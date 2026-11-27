@@ -20,6 +20,22 @@ except Exception:
 
 logger = logging.getLogger("db-cache")
 
+# Failure phrases that indicate broken tools or apologies; never cache these!
+FAILURE_PHRASES = [
+    "unable to retrieve",
+    "unable to access",
+    "cannot access",
+    "temporary connectivity issue",
+    "search failed",
+    "try again in about 30 seconds",
+    "error during agent invocation",
+    "chatgpt_ai_insights",
+    "failed to fetch",
+    "execution failed",
+    "i apologize",
+    "could not access",
+]
+
 # ---------------------------------------------------------------------------
 # DNS Resilience for Indian ISPs (e.g. ACT Fibernet/Jio DNS poisoning of *.supabase.co)
 # ---------------------------------------------------------------------------
@@ -37,6 +53,46 @@ def _resilient_getaddrinfo(host, port, *args, **kwargs):
     return _orig_getaddrinfo(host, port, *args, **kwargs)
 
 socket.getaddrinfo = _resilient_getaddrinfo
+
+
+def get_dynamic_ttl_hours(query: str) -> float:
+    """
+    Calculates dynamic TTL window based on query time sensitivity:
+    - 15 minutes (0.25h) for volatile market, stock, live scores, and "today" queries.
+    - 24 hours for general research, technical docs, and evergreen web content.
+    """
+    q_lower = query.lower()
+    realtime_triggers = [
+        "today", "now", "live", "current", "latest", "stock", "price",
+        "gainer", "loser", "market", "nifty", "sensex", "nasdaq", "score",
+        "weather", "crypto", "bitcoin", "news"
+    ]
+    if any(trigger in q_lower for trigger in realtime_triggers):
+        return 0.25  # 15 minutes TTL for real-time data
+    return 24.0      # 24 hours TTL for standard queries
+
+
+def is_cacheable_response(result: str, tool_calls_count: int) -> bool:
+    """
+    Quality gate: Ensures answers backed by zero tool calls or containing
+    failure/refusal phrases never poison the cache.
+    """
+    if tool_calls_count <= 0:
+        logger.info("Cache rejected: Answer used 0 tools (hallucinated or fallback response).")
+        return False
+
+    res_lower = result.lower()
+    for phrase in FAILURE_PHRASES:
+        if phrase in res_lower:
+            logger.info(f"Cache rejected: Answer contains failure indicator '{phrase}'.")
+            return False
+
+    if len(result.strip()) < 50:
+        logger.info("Cache rejected: Answer too short to be a valid extraction.")
+        return False
+
+    return True
+
 
 # ---------------------------------------------------------------------------
 # Supabase Cache & Query Registry Manager
@@ -69,14 +125,17 @@ class SupabaseCacheManager:
         normalized = " ".join(query.strip().lower().split())
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
-    def get_cached_result(self, query: str, ttl_hours: int = 24) -> Optional[Dict[str, Any]]:
+    def get_cached_result(self, query: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         """
-        Look up an exact-match query in Supabase cache within the given TTL.
-        Returns cached dict if found, else None.
+        Looks up a verified cached response in Supabase within the dynamic TTL window.
+        Bypassed if force_refresh is True or if stored result contains failure markers.
         """
-        if not self.client:
+        if not self.client or force_refresh:
+            if force_refresh:
+                logger.info(f"Force refresh requested: Bypassing cache for '{query[:40]}...'")
             return None
 
+        ttl_hours = get_dynamic_ttl_hours(query)
         q_hash = self.hash_query(query)
         try:
             cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=ttl_hours)).isoformat()
@@ -90,8 +149,17 @@ class SupabaseCacheManager:
                 .execute()
             )
             if resp.data and len(resp.data) > 0:
-                logger.info(f"Cache HIT for query: '{query[:40]}...'")
-                return resp.data[0]
+                row = resp.data[0]
+                cached_text = row.get("result", "")
+                
+                # Check for poisoned cache row
+                if any(phrase in cached_text.lower() for phrase in FAILURE_PHRASES):
+                    logger.warning(f"Cache entry for '{query[:40]}...' contains failure phrase. Evicting and ignoring.")
+                    return None
+
+                logger.info(f"Cache HIT for '{query[:40]}...' (TTL: {ttl_hours}h)")
+                return row
+
             return None
         except Exception as e:
             logger.warning(f"Cache lookup failed (non-fatal): {e}")
@@ -103,12 +171,16 @@ class SupabaseCacheManager:
         result: str,
         selected_tools: List[str],
         execution_time_seconds: float,
-        is_cached: bool = False
+        tool_calls_count: int = 1
     ) -> bool:
         """
-        Save executed query and response into Supabase for audit logs and future cache hits.
+        Saves high-quality verified agent extractions into Supabase.
+        Guarded against saving failed tool executions or tool-less responses.
         """
         if not self.client:
+            return False
+
+        if not is_cacheable_response(result, tool_calls_count):
             return False
 
         q_hash = self.hash_query(query)
@@ -119,10 +191,10 @@ class SupabaseCacheManager:
                 "result": result,
                 "selected_tools": selected_tools,
                 "execution_time_seconds": execution_time_seconds,
-                "is_cached": is_cached,
+                "is_cached": False,
             }
             self.client.table("scrapex_queries").insert(row).execute()
-            logger.info(f"Logged query to Supabase: '{query[:40]}...'")
+            logger.info(f"Saved verified extraction to Supabase: '{query[:40]}...' ({tool_calls_count} tools executed)")
             return True
         except Exception as e:
             logger.warning(f"Failed to save query to Supabase (non-fatal): {e}")

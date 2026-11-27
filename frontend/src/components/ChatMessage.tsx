@@ -16,15 +16,17 @@ import {
   Clock,
   Sparkles,
   Globe2,
+  RotateCw,
 } from 'lucide-react';
 import { ChatMessage as ChatMessageType } from '@/types';
 
 interface ChatMessageProps {
   message: ChatMessageType;
   isStreaming?: boolean;
+  onRetryLive?: () => void;
 }
 
-export default function ChatMessage({ message, isStreaming = false }: ChatMessageProps) {
+export default function ChatMessage({ message, isStreaming = false, onRetryLive }: ChatMessageProps) {
   const isUser = message.role === 'user';
   const [copied, setCopied] = React.useState(false);
   const [toolsOpen, setToolsOpen] = React.useState(false);
@@ -194,18 +196,29 @@ export default function ChatMessage({ message, isStreaming = false }: ChatMessag
           </div>
         ) : null}
 
-        {/* Bottom Copy Action */}
+        {/* Bottom Actions */}
         {message.content && (
           <div className="flex items-center justify-end gap-2 pt-4 mt-4 border-t border-zinc-100">
+            {onRetryLive && message.status !== 'streaming' && (
+              <button
+                onClick={onRetryLive}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs sm:text-sm font-medium text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 border border-zinc-200 transition-colors cursor-pointer shadow-2xs"
+                title="Bypass cache and force live extraction"
+              >
+                <RotateCw className="w-3.5 h-3.5 text-zinc-500" />
+                <span>Re-scrape Live</span>
+              </button>
+            )}
+
             <button
               onClick={copyToClipboard}
-              className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 border border-zinc-200 transition-colors cursor-pointer shadow-2xs"
+              className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-medium text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 border border-zinc-200 transition-colors cursor-pointer shadow-2xs"
               title="Copy markdown"
             >
               {copied ? (
                 <>
                   <Check className="w-4 h-4 text-zinc-950" />
-                  <span className="text-zinc-950 font-semibold">Copied to Clipboard</span>
+                  <span className="text-zinc-950 font-semibold">Copied</span>
                 </>
               ) : (
                 <>

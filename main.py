@@ -182,6 +182,7 @@ class ScrapeRequest(BaseModel):
     )
     top_k_tools: int = Field(default=3, ge=1, le=6, description="Number of semantic tools to retrieve")
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+    force_refresh: bool = Field(default=False, description="Bypass cache and force a live agent re-scrape")
 
 class ScrapeResponse(BaseModel):
     query: str
@@ -282,8 +283,8 @@ async def health_check():
 
 @app.post("/api/scrape", response_model=ScrapeResponse, dependencies=[Depends(check_rate_limit)], tags=["Scraping"])
 async def execute_scrape(request: ScrapeRequest):
-    # 1. Check Supabase Cache (Exact match within 24h TTL)
-    cached = db_cache.get_cached_result(request.query, ttl_hours=24)
+    # 1. Check Supabase Cache (Bypassed if force_refresh=True)
+    cached = db_cache.get_cached_result(request.query, force_refresh=request.force_refresh)
     if cached:
         cached_result = cached.get("result", "") + "\n\n*(⚡ Served from ScrapeX Supabase Cache)*"
         return ScrapeResponse(
@@ -299,7 +300,7 @@ async def execute_scrape(request: ScrapeRequest):
     try:
         run_config = {
             "tags": ["scrapex-agent"],
-            "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools}
+            "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
         }
         response = await agent.ainvoke({"messages": [("human", request.query)]}, config=run_config)
         raw_content = response["messages"][-1].content
@@ -307,8 +308,14 @@ async def execute_scrape(request: ScrapeRequest):
         final_message = extract_text_content(raw_content)
         duration = (datetime.datetime.now() - start_time).total_seconds()
 
-        # Save to Supabase for audit logs and future cache hits
-        db_cache.save_query(request.query, final_message, selected_tools, round(duration, 2), is_cached=False)
+        # Count verified tool executions
+        tool_calls_count = sum(
+            len(m.tool_calls) for m in response.get("messages", [])
+            if isinstance(m, AIMessage) and getattr(m, "tool_calls", None)
+        )
+
+        # Save to Supabase only if verified and high quality
+        db_cache.save_query(request.query, final_message, selected_tools, round(duration, 2), tool_calls_count=tool_calls_count)
 
         return ScrapeResponse(
             query=request.query,
@@ -330,8 +337,8 @@ async def stream_scrape(request: ScrapeRequest):
     Emits real-time progress events: tool calls, tool returns, and final chunks.
     Checks Supabase cache before running live scrape to preserve tokens.
     """
-    # 1. Check Supabase Cache (Exact match within 24h TTL)
-    cached = db_cache.get_cached_result(request.query, ttl_hours=24)
+    # 1. Check Supabase Cache (Bypassed if force_refresh=True)
+    cached = db_cache.get_cached_result(request.query, force_refresh=request.force_refresh)
     if cached:
         async def cached_event_generator() -> AsyncGenerator[str, None]:
             cached_tools = cached.get("selected_tools", [])
@@ -360,16 +367,18 @@ async def stream_scrape(request: ScrapeRequest):
 
         seen_messages = 0
         final_synthesized_text = ""
+        tool_calls_count = 0
         try:
             run_config = {
                 "tags": ["scrapex-agent"],
-                "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools}
+                "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
             }
             async for event in agent.astream({"messages": [("human", request.query)]}, stream_mode="values", config=run_config):
                 messages = event.get("messages", [])
                 for msg in messages[seen_messages:]:
                     # 1. LLM decided to invoke a tool
                     if isinstance(msg, AIMessage) and msg.tool_calls:
+                        tool_calls_count += len(msg.tool_calls)
                         for tc in msg.tool_calls:
                             payload = {"tool": tc.get("name"), "args": tc.get("args")}
                             yield f"event: tool_call\ndata: {json.dumps(payload)}\n\n"
@@ -389,10 +398,16 @@ async def stream_scrape(request: ScrapeRequest):
 
                 seen_messages = len(messages)
 
-            # Persist successful live scrape into Supabase
+            # Persist into Supabase ONLY if verified with real tools and no failure markers
             if final_synthesized_text:
                 duration = (datetime.datetime.now() - start_time).total_seconds()
-                db_cache.save_query(request.query, final_synthesized_text, selected_tools, round(duration, 2), is_cached=False)
+                db_cache.save_query(
+                    request.query,
+                    final_synthesized_text,
+                    selected_tools,
+                    round(duration, 2),
+                    tool_calls_count=tool_calls_count
+                )
 
             yield "event: complete\ndata: {}\n\n"
 

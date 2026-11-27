@@ -172,7 +172,7 @@ export default function Home() {
   };
 
   // 4. Submit Query & Stream Execution
-  const handleSubmitQuery = async (queryText: string) => {
+  const handleSubmitQuery = async (queryText: string, forceRefresh: boolean = false) => {
     const trimmed = queryText.trim();
     if (!trimmed || isStreaming || !activeSession) return;
 
@@ -243,6 +243,7 @@ export default function Home() {
       query: trimmed,
       topK: settings.topK,
       temperature: settings.temperature,
+      forceRefresh,
       signal: controller.signal,
       onMetadata: (data) => {
         updateAssistantMsg((msg) => ({
@@ -350,13 +351,21 @@ export default function Home() {
               <EmptyState onSelectPrompt={(prompt) => handleSubmitQuery(prompt)} />
             ) : (
               <div className="space-y-6">
-                {activeSession.messages.map((message) => (
-                  <ChatMessage
-                    key={message.id}
-                    message={message}
-                    isStreaming={isStreaming && message.id.startsWith('assistant_')}
-                  />
-                ))}
+                {activeSession.messages.map((message, idx) => {
+                  const prevUserMsg = idx > 0 ? activeSession.messages[idx - 1] : null;
+                  return (
+                    <ChatMessage
+                      key={message.id}
+                      message={message}
+                      isStreaming={isStreaming && message.id.startsWith('assistant_')}
+                      onRetryLive={
+                        message.role === 'assistant' && prevUserMsg?.role === 'user' && !isStreaming
+                          ? () => handleSubmitQuery(prevUserMsg.content, true)
+                          : undefined
+                      }
+                    />
+                  );
+                })}
                 <div ref={messagesEndRef} />
               </div>
             )}

@@ -37,6 +37,7 @@ export interface StreamScrapeParams {
   query: string;
   topK: number;
   temperature: number;
+  forceRefresh?: boolean;
   signal?: AbortSignal;
   onMetadata?: (data: { selected_tools: string[] }) => void;
   onToolCall?: (data: { tool: string; args?: Record<string, any> }) => void;
@@ -51,6 +52,7 @@ export async function streamScrape({
   query,
   topK,
   temperature,
+  forceRefresh = false,
   signal,
   onMetadata,
   onToolCall,
@@ -71,6 +73,7 @@ export async function streamScrape({
         query,
         top_k_tools: topK,
         temperature,
+        force_refresh: Boolean(forceRefresh),
       }),
       signal,
     });
