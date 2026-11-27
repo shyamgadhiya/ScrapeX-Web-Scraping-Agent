@@ -156,7 +156,7 @@ class BrightDataMCPManager:
             safe_name = tool.name.replace("-", "_")
             input_schema = getattr(tool, "inputSchema", {}) or {}
             schema_model = build_pydantic_schema(safe_name, input_schema)
-            clean_desc = (tool.description or f"Tool: {tool.name}").split(".")[0] + "."
+            clean_desc = (tool.description or f"Tool: {tool.name}")[:250].strip()
 
             lc_tools.append(
                 MCPToolWrapper(
