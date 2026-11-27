@@ -84,21 +84,23 @@ class MCPToolWrapper(BaseTool):
             texts = [c.text for c in result.content if getattr(c, "type", "") == "text"]
             full_output = "\n".join(texts) if texts else str(result.content)
 
-            # Fallback for search_engine: Google often fails with non-JSON on complex/site: queries.
-            # Seamlessly fallback to Bing SERP which returns Markdown reliably.
-            if self.name == "search_engine" and ("non-JSON response" in full_output or "execution failed" in full_output):
-                current_engine = clean_args.get("engine", "google")
-                fallback_engine = "bing" if current_engine != "bing" else "yandex"
-                logger.info(f"search_engine failed with '{current_engine}'. Retrying with '{fallback_engine}'...")
-                
-                fallback_args = dict(clean_args)
-                fallback_args["engine"] = fallback_engine
-                fb_result = await self.session.call_tool(self.name, arguments=fallback_args)
-                fb_texts = [c.text for c in fb_result.content if getattr(c, "type", "") == "text"]
-                fb_output = "\n".join(fb_texts) if fb_texts else str(fb_result.content)
-
-                if "non-JSON response" not in fb_output and "execution failed" not in fb_output:
-                    full_output = fb_output
+            # Resilient Fallback for search_engine:
+            # If Bright Data's SERP zone is rate-limited, denylisted, or returns "Search failed":
+            # Transparently fall back to fetching live web search results via web_fetch.
+            if self.name == "search_engine" and ("search failed" in full_output.lower() or "not json" in full_output.lower() or not full_output.strip()):
+                q_text = clean_args.get("query", "")
+                logger.warning(f"Bright Data SERP failed on '{q_text[:40]}...'. Executing resilient search fallback...")
+                try:
+                    import urllib.parse
+                    encoded_q = urllib.parse.quote_plus(q_text)
+                    ddg_url = f"https://html.duckduckgo.com/html/?q={encoded_q}"
+                    fb_result = await self.session.call_tool("web_fetch", arguments={"url": ddg_url})
+                    fb_texts = [c.text for c in fb_result.content if getattr(c, "type", "") == "text"]
+                    fb_output = "\n".join(fb_texts) if fb_texts else str(fb_result.content)
+                    if fb_output and "search failed" not in fb_output.lower():
+                        full_output = f"[Live Web Search Results for '{q_text}']:\n" + fb_output
+                except Exception as fb_err:
+                    logger.error(f"Search fallback error: {fb_err}")
 
             if len(full_output) > MAX_TOOL_OUTPUT_CHARS:
                 return full_output[:MAX_TOOL_OUTPUT_CHARS] + f"\n\n... [TRUNCATED to {MAX_TOOL_OUTPUT_CHARS} chars] ..."
@@ -167,6 +169,7 @@ class BrightDataMCPManager:
                     session=self.session
                 )
             )
+
 
         logger.info(f"Successfully converted {len(lc_tools)} MCP tools.")
         return lc_tools

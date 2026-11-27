@@ -91,4 +91,11 @@ class SemanticToolRetriever:
             if fetch_tool:
                 selected_tools[1] = fetch_tool
 
+        # If user explicitly provides a URL, prioritize web_fetch at index 0
+        if ("http://" in query.lower() or "https://" in query.lower()) and any(t.name == "web_fetch" for t in self.tools):
+            fetch_tool = next((t for t in self.tools if t.name == "web_fetch"), None)
+            if fetch_tool and fetch_tool in selected_tools:
+                selected_tools.remove(fetch_tool)
+                selected_tools.insert(0, fetch_tool)
+
         return selected_tools
