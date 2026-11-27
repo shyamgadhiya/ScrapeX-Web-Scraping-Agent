@@ -40,6 +40,7 @@ from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
 # Import our modular components
 from tool_retriever import SemanticToolRetriever
 from mcp_tools import BrightDataMCPManager
+from db_cache import db_cache
 
 # ---------------------------------------------------------------------------
 # Logging Configuration
@@ -268,12 +269,24 @@ async def health_check():
         "status": "healthy" if is_ready else "initializing",
         "mcp_connected": state.mcp_manager is not None and state.mcp_manager.session is not None,
         "indexed_tools": len(state.retriever.tools) if state.retriever else 0,
-        "langsmith_tracing": os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true"
+        "langsmith_tracing": os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true",
+        "supabase_connected": db_cache.client is not None
     }
 
 
 @app.post("/api/scrape", response_model=ScrapeResponse, dependencies=[Depends(check_rate_limit)], tags=["Scraping"])
 async def execute_scrape(request: ScrapeRequest):
+    # 1. Check Supabase Cache (Exact match within 24h TTL)
+    cached = db_cache.get_cached_result(request.query, ttl_hours=24)
+    if cached:
+        cached_result = cached.get("result", "") + "\n\n*(⚡ Served from ScrapeX Supabase Cache)*"
+        return ScrapeResponse(
+            query=request.query,
+            selected_tools=cached.get("selected_tools", []),
+            result=cached_result,
+            execution_time_seconds=0.01
+        )
+
     start_time = datetime.datetime.now()
     agent, selected_tools = build_request_agent(request.query, request.top_k_tools, request.temperature)
 
@@ -287,6 +300,9 @@ async def execute_scrape(request: ScrapeRequest):
         
         final_message = extract_text_content(raw_content)
         duration = (datetime.datetime.now() - start_time).total_seconds()
+
+        # Save to Supabase for audit logs and future cache hits
+        db_cache.save_query(request.query, final_message, selected_tools, round(duration, 2), is_cached=False)
 
         return ScrapeResponse(
             query=request.query,
@@ -306,7 +322,30 @@ async def stream_scrape(request: ScrapeRequest):
     """
     Server-Sent Events (SSE) streaming endpoint.
     Emits real-time progress events: tool calls, tool returns, and final chunks.
+    Checks Supabase cache before running live scrape to preserve tokens.
     """
+    # 1. Check Supabase Cache (Exact match within 24h TTL)
+    cached = db_cache.get_cached_result(request.query, ttl_hours=24)
+    if cached:
+        async def cached_event_generator() -> AsyncGenerator[str, None]:
+            cached_tools = cached.get("selected_tools", [])
+            yield f"event: metadata\ndata: {json.dumps({'selected_tools': cached_tools, 'cached': True})}\n\n"
+            cached_text = cached.get("result", "") + "\n\n*(⚡ Served from ScrapeX Supabase Cache)*"
+            yield f"event: final_result\ndata: {json.dumps({'text': cached_text})}\n\n"
+            yield "event: complete\ndata: {}\n\n"
+
+        return StreamingResponse(
+            cached_event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            }
+        )
+
+    # 2. Live Agent Scrape
+    start_time = datetime.datetime.now()
     agent, selected_tools = build_request_agent(request.query, request.top_k_tools, request.temperature)
 
     async def event_generator() -> AsyncGenerator[str, None]:
@@ -314,6 +353,7 @@ async def stream_scrape(request: ScrapeRequest):
         yield f"event: metadata\ndata: {json.dumps({'selected_tools': selected_tools})}\n\n"
 
         seen_messages = 0
+        final_synthesized_text = ""
         try:
             run_config = {
                 "tags": ["scrapex-agent"],
@@ -337,10 +377,16 @@ async def stream_scrape(request: ScrapeRequest):
                     # 3. Final synthesized answer
                     elif isinstance(msg, AIMessage) and not msg.tool_calls:
                         text_content = extract_text_content(msg.content)
+                        final_synthesized_text = text_content
                         payload = {"text": text_content}
                         yield f"event: final_result\ndata: {json.dumps(payload)}\n\n"
 
                 seen_messages = len(messages)
+
+            # Persist successful live scrape into Supabase
+            if final_synthesized_text:
+                duration = (datetime.datetime.now() - start_time).total_seconds()
+                db_cache.save_query(request.query, final_synthesized_text, selected_tools, round(duration, 2), is_cached=False)
 
             yield "event: complete\ndata: {}\n\n"
 

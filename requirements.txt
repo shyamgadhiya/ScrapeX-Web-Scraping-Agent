@@ -22,3 +22,6 @@ numpy
 # SSL Certificate & Networking
 certifi
 truststore
+
+# Supabase Database & Cache Registry
+supabase

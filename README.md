@@ -42,6 +42,11 @@ An autonomous web data extraction, multi-source research, and synthesis agent po
 - Chat history, sessions, and agent configurations persist directly in browser `localStorage`.
 - Supports creating new sessions, switching conversations, searching history, and exporting sessions to formatted Markdown without requiring an external database.
 
+### 8. Supabase Caching & Query Registry (Token Budgeting)
+- **O(1) Exact-Match Cache**: Hashes queries (SHA-256) to look up prior extractions in Supabase within a 24-hour TTL window, bypassing the LLM and Bright Data for instant answers ($0 token cost).
+- **Persistent Audit Trail**: Records every query, selected tools, execution latency, and full synthesis for observability and compliance.
+- **DNS Resilience**: Built-in fallback resolving directly to Cloudflare Anycast IPs to bypass localized ISP DNS blocks.
+
 ---
 
 ## 🏗️ System Architecture
@@ -61,10 +66,11 @@ An autonomous web data extraction, multi-source research, and synthesis agent po
 │                                                        │
 │  1. Non-Blocking Boot ──► Instant Port Binding (<1s)   │
 │  2. In-Memory Guard   ──► IP Rate Limiting (10 req/m)  │
-│  3. Tool Retriever    ──► TF-IDF Vectorizer (top-k)    │
-│  4. LangGraph ReAct   ──► Gemini 3.1 Flash (Primary)   │
+│  3. Supabase Cache    ──► 24h Exact-Match Check ($0)   │
+│  4. Tool Retriever    ──► TF-IDF Vectorizer (top-k)    │
+│  5. LangGraph ReAct   ──► Gemini 3.1 Flash (Primary)   │
 │                           └─► Groq Qwen (Fallback)     │
-│  5. Tool Dispatch     ──► MCPToolWrapper (mcp_tools.py)│
+│  6. Tool Dispatch     ──► MCPToolWrapper (mcp_tools.py)│
 └───────────────────────────┬────────────────────────────┘
                             │ stdio ClientSession (Node 22)
                             ▼
