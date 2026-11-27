@@ -267,7 +267,8 @@ async def health_check():
     return {
         "status": "healthy" if is_ready else "initializing",
         "mcp_connected": state.mcp_manager is not None and state.mcp_manager.session is not None,
-        "indexed_tools": len(state.retriever.tools) if state.retriever else 0
+        "indexed_tools": len(state.retriever.tools) if state.retriever else 0,
+        "langsmith_tracing": os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true"
     }
 
 
@@ -277,7 +278,11 @@ async def execute_scrape(request: ScrapeRequest):
     agent, selected_tools = build_request_agent(request.query, request.top_k_tools, request.temperature)
 
     try:
-        response = await agent.ainvoke({"messages": [("human", request.query)]})
+        run_config = {
+            "tags": ["scrapex-agent"],
+            "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools}
+        }
+        response = await agent.ainvoke({"messages": [("human", request.query)]}, config=run_config)
         raw_content = response["messages"][-1].content
         
         final_message = extract_text_content(raw_content)
@@ -310,7 +315,11 @@ async def stream_scrape(request: ScrapeRequest):
 
         seen_messages = 0
         try:
-            async for event in agent.astream({"messages": [("human", request.query)]}, stream_mode="values"):
+            run_config = {
+                "tags": ["scrapex-agent"],
+                "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools}
+            }
+            async for event in agent.astream({"messages": [("human", request.query)]}, stream_mode="values", config=run_config):
                 messages = event.get("messages", [])
                 for msg in messages[seen_messages:]:
                     # 1. LLM decided to invoke a tool
