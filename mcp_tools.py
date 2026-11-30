@@ -1,9 +1,12 @@
 import os
 import sys
+import json
 import logging
-from typing import Any, Dict, List, Type
+import urllib.parse
+from typing import Any, Dict, List, Optional, Type
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, create_model
+import jsonschema
 
 from langchain_core.tools import BaseTool
 from mcp import ClientSession, StdioServerParameters
@@ -13,36 +16,63 @@ from mcp.client.stdio import stdio_client
 load_dotenv()
 
 logger = logging.getLogger("mcp-tools")
-MAX_TOOL_OUTPUT_CHARS = 4000  # Token safety limit
+MAX_TOOL_OUTPUT_CHARS = 8000  # Token safety limit while retaining page body after site headers
+
+
+def _resolve_json_type(prop_attrs: dict) -> Any:
+    """Maps JSON Schema property attributes to clean Python/Pydantic types."""
+    schema_type = prop_attrs.get("type", "string")
+    if schema_type == "string":
+        return str
+    if schema_type == "integer":
+        return int
+    if schema_type == "number":
+        return float
+    if schema_type == "boolean":
+        return bool
+    if schema_type == "object":
+        return Dict[str, Any]
+    if schema_type == "array":
+        items = prop_attrs.get("items", {})
+        if isinstance(items, dict):
+            item_type = items.get("type")
+            if item_type == "string":
+                return List[str]
+            if item_type == "object":
+                return List[Dict[str, Any]]
+        return List[Any]
+    return Any
+
 
 def build_pydantic_schema(tool_name: str, input_schema: dict) -> Type[BaseModel]:
+    """Builds a Pydantic args schema strictly matching the MCP tool's JSON schema."""
     properties = input_schema.get("properties", {}) if isinstance(input_schema, dict) else {}
     required_fields = input_schema.get("required", []) if isinstance(input_schema, dict) else []
 
     field_definitions = {}
-    type_map = {
-        "string": str,
-        "integer": int,
-        "number": float,
-        "boolean": bool,
-        "array": list,
-        "object": dict,
-    }
-
     for prop_name, prop_attrs in properties.items():
-        prop_type = type_map.get(prop_attrs.get("type", "string"), Any)
-        prop_desc = (prop_attrs.get("description", "") or "")[:150]
-        default_val = prop_attrs.get("default", ... if prop_name in required_fields else None)
+        if not isinstance(prop_attrs, dict):
+            continue
+        prop_type = _resolve_json_type(prop_attrs)
+        prop_desc = (prop_attrs.get("description", "") or "").strip()
+        if "enum" in prop_attrs and isinstance(prop_attrs["enum"], list):
+            enum_str = ", ".join(map(str, prop_attrs["enum"]))
+            prop_desc = f"{prop_desc} Allowed values: [{enum_str}]".strip()
+        prop_desc = prop_desc[:200]
+
+        if prop_name in required_fields:
+            default_val = ...
+        else:
+            default_val = prop_attrs.get("default", None)
 
         field_definitions[prop_name] = (
             prop_type,
             Field(default=default_val, description=prop_desc)
         )
 
-    if not field_definitions:
-        field_definitions["query"] = (str, Field(default="", description="Input argument"))
-
     model_name = "".join(part.capitalize() for part in tool_name.replace("-", "_").split("_")) + "Input"
+    # Zero-arg tools (e.g. scraping_browser_get_text) legitimately have empty properties;
+    # never invent synthetic fields that fail MCP `additionalProperties: false`.
     return create_model(model_name, **field_definitions)
 
 
@@ -52,61 +82,117 @@ class MCPToolWrapper(BaseTool):
     session: Any
     args_schema: Type[BaseModel]
     raw_schema: dict
+    budget: Optional[Dict[str, Any]] = Field(default=None, exclude=True)
 
     def _run(self, *args, **kwargs):
         raise NotImplementedError("Use async execution for MCP tools.")
 
-    async def _arun(self, **kwargs) -> Any:
+    def _normalize_and_validate(self, kwargs: Dict[str, Any]) -> tuple[Dict[str, Any], Optional[str]]:
+        """Normalizes common arg aliases and validates against the MCP JSON schema before calling MCP."""
         clean_args = {k: v for k, v in kwargs.items() if v is not None}
-        required_props = self.raw_schema.get("required", [])
+        raw_schema = self.raw_schema if isinstance(self.raw_schema, dict) else {}
+        properties = raw_schema.get("properties", {}) or {}
+        required_props = raw_schema.get("required", []) or []
 
-        # Auto-map query/url
-        if "query" in required_props and "query" not in clean_args:
-            for alt in ["input", "search", "q", "url"]:
+        # Auto-map query/url aliases only when target property exists in schema
+        if "query" in properties and "query" not in clean_args:
+            for alt in ["input", "search", "q"]:
                 if alt in clean_args:
                     clean_args["query"] = clean_args.pop(alt)
                     break
 
-        if "url" in required_props and "url" not in clean_args:
+        if "url" in properties and "url" not in clean_args:
             for alt in ["input", "query", "link"]:
-                if alt in clean_args and str(clean_args[alt]).startswith("http"):
+                if alt in clean_args and str(clean_args[alt]).startswith(("http://", "https://")):
                     clean_args["url"] = clean_args.pop(alt)
                     break
 
-        # Proactively use Bing for site: queries to avoid Bright Data Google SERP non-JSON failures
+        # Strip unknown keys if schema forbids additionalProperties and properties are declared
+        if raw_schema.get("additionalProperties") is False:
+            clean_args = {k: v for k, v in clean_args.items() if k in properties}
+
+        # Pre-flight URL format validation
+        if "url" in clean_args and not str(clean_args["url"]).startswith(("http://", "https://")):
+            return clean_args, f"Schema Validation Error on '{self.name}': 'url' must start with http:// or https://."
+
+        # Pre-flight JSON Schema validation (required fields, types, enums, min/max bounds)
+        if raw_schema:
+            try:
+                jsonschema.validate(instance=clean_args, schema=raw_schema)
+            except jsonschema.ValidationError as err:
+                return clean_args, (
+                    f"Schema Validation Error on '{self.name}': {err.message}. "
+                    f"Required fields: {required_props}. Allowed parameters: {list(properties.keys())}."
+                )
+
+        # Proactively use Bing for site: queries when engine is omitted
         if self.name == "search_engine" and "query" in clean_args:
-            q_str = str(clean_args["query"]).lower()
-            if "site:" in q_str and "engine" not in clean_args:
+            if "site:" in str(clean_args["query"]).lower() and "engine" not in clean_args:
                 clean_args["engine"] = "bing"
+
+        return clean_args, None
+
+    def _record_failure(self, call_sig: str):
+        if self.budget is not None:
+            self.budget.setdefault("failed_calls", set()).add(call_sig)
+
+    async def _arun(self, **kwargs) -> Any:
+        clean_args, validation_error = self._normalize_and_validate(kwargs)
+        call_sig = f"{self.name}:{json.dumps(clean_args, sort_keys=True, default=str)}"
+
+        # Circuit breaker: block repeating the exact same failing call
+        if self.budget is not None:
+            if call_sig in self.budget.get("failed_calls", set()):
+                return (
+                    f"Circuit Breaker on '{self.name}': Identical parameters already failed in this query. "
+                    f"Do NOT repeat this call; try a different tool/argument or answer with gathered data."
+                )
+            if self.budget.get("calls", 0) >= self.budget.get("max_calls", 5):
+                return (
+                    "Tool Limit Reached: Maximum tool calls per query exceeded. "
+                    "Stop calling tools and synthesize your final answer now."
+                )
+            self.budget["calls"] = self.budget.get("calls", 0) + 1
+
+        if validation_error:
+            logger.warning(validation_error)
+            self._record_failure(call_sig)
+            return validation_error
 
         try:
             result = await self.session.call_tool(self.name, arguments=clean_args)
+            is_error = bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
             texts = [c.text for c in result.content if getattr(c, "type", "") == "text"]
             full_output = "\n".join(texts) if texts else str(result.content)
 
-            # Resilient Fallback for search_engine:
-            # If Bright Data's SERP zone is rate-limited, denylisted, or returns "Search failed":
-            # Transparently fall back to fetching live web search results via web_fetch.
-            if self.name == "search_engine" and ("search failed" in full_output.lower() or "not json" in full_output.lower() or not full_output.strip()):
+            # Resilient Fallback for search_engine when Bright Data SERP fails or is denylisted
+            if self.name == "search_engine" and (
+                is_error or "search failed" in full_output.lower() or "not json" in full_output.lower() or not full_output.strip()
+            ):
                 q_text = clean_args.get("query", "")
-                logger.warning(f"Bright Data SERP failed on '{q_text[:40]}...'. Executing resilient search fallback...")
+                logger.warning(f"Bright Data SERP failed on '{q_text[:40]}...'. Executing web_fetch search fallback...")
                 try:
-                    import urllib.parse
                     encoded_q = urllib.parse.quote_plus(q_text)
                     ddg_url = f"https://html.duckduckgo.com/html/?q={encoded_q}"
                     fb_result = await self.session.call_tool("web_fetch", arguments={"url": ddg_url})
+                    fb_err = bool(getattr(fb_result, "is_error", False) or getattr(fb_result, "isError", False))
                     fb_texts = [c.text for c in fb_result.content if getattr(c, "type", "") == "text"]
                     fb_output = "\n".join(fb_texts) if fb_texts else str(fb_result.content)
-                    if fb_output and "search failed" not in fb_output.lower():
+                    if not fb_err and fb_output and "search failed" not in fb_output.lower():
+                        is_error = False
                         full_output = f"[Live Web Search Results for '{q_text}']:\n" + fb_output
                 except Exception as fb_err:
                     logger.error(f"Search fallback error: {fb_err}")
+
+            if is_error or "MCP error" in full_output:
+                self._record_failure(call_sig)
 
             if len(full_output) > MAX_TOOL_OUTPUT_CHARS:
                 return full_output[:MAX_TOOL_OUTPUT_CHARS] + f"\n\n... [TRUNCATED to {MAX_TOOL_OUTPUT_CHARS} chars] ..."
 
             return full_output
         except Exception as e:
+            self._record_failure(call_sig)
             return f"Tool Execution Error on '{self.name}': {str(e)}"
 
 
@@ -128,10 +214,9 @@ class BrightDataMCPManager:
         # Clone current environment to ensure PATH, SYSTEMROOT, and Node locations are preserved
         env = dict(os.environ)
         env["API_TOKEN"] = token
-        if os.getenv("WEB_UNLOCKER_ZONE"):
-            env["WEB_UNLOCKER_ZONE"] = os.getenv("WEB_UNLOCKER_ZONE")
-        if os.getenv("BROWSER_ZONE"):
-            env["BROWSER_ZONE"] = os.getenv("BROWSER_ZONE")
+        for zone_var in ("WEB_UNLOCKER_ZONE", "BROWSER_ZONE", "SERP_ZONE"):
+            if os.getenv(zone_var):
+                env[zone_var] = os.getenv(zone_var)
 
         command = "npx.cmd" if os.name == "nt" else "npx"
         server_params = StdioServerParameters(
@@ -142,7 +227,7 @@ class BrightDataMCPManager:
 
         # Write stderr to a persistent log file so errors are never lost
         self._err_file = open("mcp_stderr.log", "a", encoding="utf-8")
-        
+
         self.stdio_ctx = stdio_client(server_params, errlog=self._err_file)
         read_stream, write_stream = await self.stdio_ctx.__aenter__()
 
@@ -156,7 +241,12 @@ class BrightDataMCPManager:
         lc_tools = []
         for tool in raw_tools:
             safe_name = tool.name.replace("-", "_")
-            input_schema = getattr(tool, "inputSchema", {}) or {}
+            # Support both MCP Python SDK v2 (`input_schema`) and v1 (`inputSchema`)
+            raw_schema = getattr(tool, "input_schema", None)
+            if not raw_schema:
+                raw_schema = getattr(tool, "inputSchema", None) or {}
+            input_schema = dict(raw_schema) if not isinstance(raw_schema, dict) else raw_schema
+
             schema_model = build_pydantic_schema(safe_name, input_schema)
             clean_desc = (tool.description or f"Tool: {tool.name}")[:250].strip()
 
@@ -169,7 +259,6 @@ class BrightDataMCPManager:
                     session=self.session
                 )
             )
-
 
         logger.info(f"Successfully converted {len(lc_tools)} MCP tools.")
         return lc_tools

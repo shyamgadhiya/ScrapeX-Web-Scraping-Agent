@@ -33,14 +33,17 @@ load_dotenv()
 
 from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain.agents import create_agent
 from langgraph.prebuilt import create_react_agent
+from langgraph.errors import GraphRecursionError
 from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
 
 # Import our modular components
-from tool_retriever import SemanticToolRetriever
+from tool_retriever import SemanticToolRetriever, MAX_RETRIEVED_TOOLS
 from mcp_tools import BrightDataMCPManager
 from db_cache import db_cache
+
+MAX_GRAPH_STEPS = 10          # Hard LangGraph step cap to prevent infinite tool loops
+MAX_TOOL_CALLS_PER_QUERY = 5  # Hard per-query tool execution cap
 
 # ---------------------------------------------------------------------------
 # Logging Configuration
@@ -201,7 +204,11 @@ def build_request_agent(query: str, top_k: int, temperature: float):
             detail="Tool retriever is still initializing MCP tools. Please retry in a few seconds."
         )
 
-    selected_tools = state.retriever.get_relevant_tools(query, top_k=top_k)
+    capped_top_k = min(top_k, MAX_RETRIEVED_TOOLS)
+    raw_selected_tools = state.retriever.get_relevant_tools(query, top_k=capped_top_k)
+    # Isolate per-request call count & failure circuit-breaker budget on shallow copies
+    request_budget = {"calls": 0, "max_calls": MAX_TOOL_CALLS_PER_QUERY, "failed_calls": set()}
+    selected_tools = [t.model_copy(update={"budget": request_budget}) for t in raw_selected_tools]
     current_date = datetime.datetime.now().strftime("%B %d, %Y")
 
     # 1. Primary Model: Gemini 3.1 Flash Lite (Fast & cost-effective)
@@ -236,7 +243,11 @@ CRITICAL WORKFLOW RULES:
    - Once search results return candidate URLs, call `web_fetch(url=...)` on the top result to read the full page, tables, or discussions.
    - For LinkedIn company/personnel searches, use `business_search`.
 
-3. FINAL SYNTHESIS:
+3. STRICT ERROR & BUDGET RULES:
+   - You have a strict limit of {MAX_TOOL_CALLS_PER_QUERY} tool calls per query.
+   - If a tool returns a Schema Validation Error or Circuit Breaker, do NOT retry the exact same parameters. Adjust or synthesize immediately.
+
+4. FINAL SYNTHESIS:
    - Provide direct, well-structured summaries with key numbers, tables, and insights.
    - Always cite source URLs in Markdown format [Source Name](URL)."""
 
@@ -299,6 +310,7 @@ async def execute_scrape(request: ScrapeRequest):
 
     try:
         run_config = {
+            "recursion_limit": MAX_GRAPH_STEPS,
             "tags": ["scrapex-agent"],
             "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
         }
@@ -322,6 +334,12 @@ async def execute_scrape(request: ScrapeRequest):
             selected_tools=selected_tools,
             result=final_message,
             execution_time_seconds=round(duration, 2)
+        )
+    except GraphRecursionError:
+        logger.warning(f"Agent reached max recursion limit ({MAX_GRAPH_STEPS} steps) for query: '{request.query[:50]}'")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Agent hit the maximum execution step limit without converging. Please try a more specific query or direct URL."
         )
     except Exception as e:
         logger.error(f"Error during agent invocation: {str(e)}", exc_info=True)
@@ -370,6 +388,7 @@ async def stream_scrape(request: ScrapeRequest):
         tool_calls_count = 0
         try:
             run_config = {
+                "recursion_limit": MAX_GRAPH_STEPS,
                 "tags": ["scrapex-agent"],
                 "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
             }
@@ -411,6 +430,9 @@ async def stream_scrape(request: ScrapeRequest):
 
             yield "event: complete\ndata: {}\n\n"
 
+        except GraphRecursionError:
+            logger.warning(f"Stream hit max recursion limit ({MAX_GRAPH_STEPS} steps) on query: '{request.query[:50]}'")
+            yield f"event: error\ndata: {json.dumps({'error': f'Stopped after reaching the maximum step limit ({MAX_GRAPH_STEPS}) to prevent an infinite loop. Please refine your query or retry.'})}\n\n"
         except Exception as err:
             logger.error(f"Stream error: {err}", exc_info=True)
             yield f"event: error\ndata: {json.dumps({'error': str(err)})}\n\n"

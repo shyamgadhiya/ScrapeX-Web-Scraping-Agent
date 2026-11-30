@@ -210,11 +210,11 @@ export default function Home() {
     let updatedSessions = sessions.map((s) =>
       s.id === activeSession.id
         ? {
-            ...s,
-            title: smartTitle,
-            updatedAt: Date.now(),
-            messages: currentMessages,
-          }
+          ...s,
+          title: smartTitle,
+          updatedAt: Date.now(),
+          messages: currentMessages,
+        }
         : s
     );
 

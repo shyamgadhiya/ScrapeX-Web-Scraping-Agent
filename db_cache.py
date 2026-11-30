@@ -32,7 +32,6 @@ FAILURE_PHRASES = [
     "chatgpt_ai_insights",
     "failed to fetch",
     "execution failed",
-    "i apologize",
     "could not access",
 ]
 

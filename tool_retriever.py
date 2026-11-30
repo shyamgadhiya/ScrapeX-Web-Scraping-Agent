@@ -1,50 +1,63 @@
 import numpy as np
 import logging
-from typing import List, Dict, Any
+from typing import List
 from langchain_core.tools import BaseTool
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 logger = logging.getLogger("tool-retriever")
 
-# Tools that trigger schema/enum traps, third-party LLM conflicts, or require multi-step state
+# Hard cap on tools passed per LLM turn to limit token usage and prevent tool-choice confusion
+MAX_RETRIEVED_TOOLS = 4
+
+# Tools excluded from general retrieval: third-party LLM proxies, telemetry,
+# and stateful browser micro-actions that fail without an active session.
 EXCLUDED_TOOLS = {
-    "chatgpt_ai_insights",        # Redundant & conflicts with primary Gemini/Groq LLM
-    "ask_brightdata_assistant",   # Account support bot, not a scraping tool
-    "session_stats",              # Account telemetry
+    "chatgpt_ai_insights",
+    "ask_brightdata_assistant",
+    "session_stats",
     "list_dataset_fields",
     "search_dataset",
     "refresh_scrapers",
+    "get_scraper_details",
+    "run_scraper",
     "get_scraper_progress",
+    "get_scraper_results",
     "scraping_browser_go_back",
     "scraping_browser_go_forward",
     "scraping_browser_scroll",
     "scraping_browser_scroll_to_ref",
     "scraping_browser_click_ref",
     "scraping_browser_type_ref",
+    "scraping_browser_fill_form",
     "scraping_browser_wait_for_ref",
-    "scraping_browser_network_requests"
+    "scraping_browser_network_requests",
+    "scraping_browser_screenshot",
+    "scraping_browser_snapshot",
+    "scraping_browser_get_html",
 }
 
-# Synthetic intent keywords to boost cosine similarity
+BROWSER_SESSION_TOOLS = {"scraping_browser_navigate", "scraping_browser_get_text"}
+BROWSER_INTENT_KEYWORDS = ("browser", "javascript", "dynamic", "interact", "render", "spa", "click")
+
+# Synthetic intent keywords to boost TF-IDF cosine similarity
 INTENT_BOOSTS = {
     "search_engine": "search Google Bing web results find products find news prices lookup articles reddit forums query information stock market top gainers tickers",
     "web_fetch": "scrape read webpage URL article content full text product details reddit comments forum threads table data markdown html",
-    "search_engine_batch": "run multiple parallel search queries on Google Bing at once",
-    "scrape_batch": "scrape multiple URLs web pages in parallel at once",
+    "search_engine_batch": "run multiple parallel search queries on Google Bing at once compare multiple topics",
+    "scrape_batch": "scrape fetch multiple URLs web pages in parallel at once compare links",
     "business_search": "linkedin executives employees founders company profile people staff directory job titles organization",
     "scraping_browser_navigate": "open dynamic javascript single page application SPA interactive website render DOM bypass protection",
     "scraping_browser_get_text": "read rendered text from active browser session dynamic content",
-    "scraping_browser_snapshot": "inspect DOM elements interactive controls on dynamic page",
     "search_scrapers": "find pre-built scraper for amazon linkedin instagram reviews datasets crawlers",
 }
+
 
 class SemanticToolRetriever:
     """
     Lightweight, high-speed semantic tool retriever.
-    Uses TF-IDF vectorization with intent keyword boosting to select the top-k
-    most relevant tools for any given query with sub-millisecond latency and
-    negligible RAM footprint (< 15 MB), preventing OOM kills on cloud instances.
+    Uses TF-IDF vectorization with intent keyword boosting to select a bounded
+    set of relevant tools per query with negligible RAM footprint (< 15 MB).
     """
     def __init__(self):
         self.tfidf = TfidfVectorizer(stop_words="english")
@@ -67,35 +80,47 @@ class SemanticToolRetriever:
         if not self.tools or self.corpus_vectors is None:
             return []
 
+        capped_k = max(1, min(top_k, MAX_RETRIEVED_TOOLS, len(self.tools)))
+        q_lower = query.lower()
+        allow_browser = any(kw in q_lower for kw in BROWSER_INTENT_KEYWORDS)
+        has_url = "http://" in q_lower or "https://" in q_lower
+
         query_vec = self.tfidf.transform([query])
         sim_scores = cosine_similarity(query_vec, self.corpus_vectors)[0]
-        top_indices = np.argsort(sim_scores)[::-1][:min(top_k, len(self.tools))]
+        ranked_indices = np.argsort(sim_scores)[::-1]
 
-        selected_tools = []
-        logger.info(f"Semantic Tool Retrieval for query: '{query}'")
-        for idx in top_indices:
+        # Build core anchor tools first (never overwrite one anchor with another)
+        anchor_order = ["web_fetch", "search_engine"] if has_url else ["search_engine", "web_fetch"]
+        final_tools: List[BaseTool] = []
+        seen_names = set()
+
+        for anchor_name in anchor_order:
+            if len(final_tools) >= capped_k:
+                break
+            anchor_tool = next((t for t in self.tools if t.name == anchor_name), None)
+            if anchor_tool and anchor_tool.name not in seen_names:
+                final_tools.append(anchor_tool)
+                seen_names.add(anchor_tool.name)
+
+        # Fill remaining slots from TF-IDF ranked matches
+        for idx in ranked_indices:
+            if len(final_tools) >= capped_k:
+                break
             tool = self.tools[idx]
-            selected_tools.append(tool)
-            logger.info(f"   Selected: {tool.name} (Similarity: {sim_scores[idx]:.3f})")
+            if tool.name in seen_names:
+                continue
+            if not allow_browser and tool.name in BROWSER_SESSION_TOOLS:
+                continue
+            # Require scraping_browser_navigate if scraping_browser_get_text is chosen
+            if tool.name == "scraping_browser_get_text" and "scraping_browser_navigate" not in seen_names:
+                nav_tool = next((t for t in self.tools if t.name == "scraping_browser_navigate"), None)
+                if nav_tool and len(final_tools) + 2 <= capped_k:
+                    final_tools.append(nav_tool)
+                    seen_names.add(nav_tool.name)
+                else:
+                    continue
+            final_tools.append(tool)
+            seen_names.add(tool.name)
 
-        # Ensure search_engine and web_fetch form the core dual capability:
-        # search_engine discovers URLs, web_fetch extracts full page content.
-        tool_names = [t.name for t in selected_tools]
-        if "search_engine" not in tool_names:
-            search_tool = next((t for t in self.tools if t.name == "search_engine"), None)
-            if search_tool:
-                selected_tools[0] = search_tool
-
-        if "web_fetch" not in tool_names and len(selected_tools) >= 2:
-            fetch_tool = next((t for t in self.tools if t.name == "web_fetch"), None)
-            if fetch_tool:
-                selected_tools[1] = fetch_tool
-
-        # If user explicitly provides a URL, prioritize web_fetch at index 0
-        if ("http://" in query.lower() or "https://" in query.lower()) and any(t.name == "web_fetch" for t in self.tools):
-            fetch_tool = next((t for t in self.tools if t.name == "web_fetch"), None)
-            if fetch_tool and fetch_tool in selected_tools:
-                selected_tools.remove(fetch_tool)
-                selected_tools.insert(0, fetch_tool)
-
-        return selected_tools
+        logger.info(f"Retrieved {len(final_tools)}/{capped_k} tools for query: '{query[:60]}' -> {[t.name for t in final_tools]}")
+        return final_tools
