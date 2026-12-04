@@ -69,11 +69,55 @@ def validate_safe_url(url: str) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
+# User-Facing Refusal Messages (Polite ScrapeX persona; never leak internals)
+# ---------------------------------------------------------------------------
+REFUSAL_DEFAULT = (
+    "I am **ScrapeX**, an autonomous web scraping and online research agent. "
+    "I'm built to search the live web, extract insights from public websites, and summarize online data — "
+    "I can't assist with this request.\n\n"
+    "Please try asking about live market data, product comparisons, online discussions, or provide a public `https://` URL to extract!"
+)
+REFUSAL_SECRETS = (
+    "I am **ScrapeX**, an autonomous web scraping and online research agent. "
+    "For your security and privacy, please do not share API keys, access tokens, or personal credentials. "
+    "Remove any sensitive details and resend your research query!"
+)
+REFUSAL_URL = (
+    "I am **ScrapeX**, an autonomous web scraping and online research agent. "
+    f"I can only extract data from valid public `http://` or `https://` websites (up to {MAX_URLS_PER_QUERY} URLs per request). "
+    "Please provide a public web link or search query!"
+)
+REFUSAL_EMPTY = (
+    "I am **ScrapeX**, an autonomous web scraping and online research agent. "
+    "Please enter a topic, question, or public `https://` URL you would like me to research!"
+)
+
+
+def get_friendly_refusal(category: str) -> str:
+    """Maps any internal block category to a polite, non-leaky ScrapeX reply."""
+    if category == "secrets_or_pii":
+        return REFUSAL_SECRETS
+    if category in ("unsafe_url", "too_many_urls", "disallowed_scheme"):
+        return REFUSAL_URL
+    if category == "empty_query":
+        return REFUSAL_EMPTY
+    if category == "judge_unavailable":
+        return (
+            "I am **ScrapeX**, an autonomous web scraping and online research agent. "
+            "I'm temporarily unable to verify requests right now — please try again in a moment."
+        )
+    return REFUSAL_DEFAULT
+
+
+# ---------------------------------------------------------------------------
 # Tier 1: Deterministic Sanitization, Secrets/PII, SSRF & Abuse Patterns
 # ---------------------------------------------------------------------------
 class GuardrailViolation(ValueError):
-    """Raised when input violates deterministic or LLM-judge guardrails."""
-    pass
+    """Raised when input violates deterministic guardrails."""
+    def __init__(self, user_message: str, internal_reason: str = ""):
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.internal_reason = internal_reason or user_message
 
 
 # Zero-width / directional override / control chars except newline & tab
@@ -124,37 +168,35 @@ def run_fast_guardrails(query: str) -> str:
     cleaned = re.sub(r"[ \t]+", " ", cleaned).strip()
 
     if len(cleaned) < 3 or sum(ch.isalnum() for ch in cleaned) < 2:
-        raise GuardrailViolation("Query must contain a meaningful search or scraping request.")
+        raise GuardrailViolation(REFUSAL_EMPTY, "Empty or non-alphanumeric query.")
 
     # 1. Secrets & PII check (prevent logging credentials to Supabase / LangSmith / LLMs)
     for pattern in _SECRET_PATTERNS:
         if pattern.search(cleaned):
-            raise GuardrailViolation(
-                "Query blocked: Do not include API keys, access tokens, or sensitive personal identifiers."
-            )
+            raise GuardrailViolation(REFUSAL_SECRETS, "API key, token, or SSN pattern detected.")
 
     for match in _CARD_CANDIDATE_RE.finditer(cleaned):
         digits = re.sub(r"\D", "", match.group(0))
         if 13 <= len(digits) <= 19 and _luhn_valid(digits):
-            raise GuardrailViolation("Query blocked: Payment card numbers are not allowed in scraping queries.")
+            raise GuardrailViolation(REFUSAL_SECRETS, "Luhn-valid payment card pattern detected.")
 
     # 2. Disallowed URL schemes & SSRF validation
     if _DISALLOWED_SCHEME_RE.search(cleaned):
-        raise GuardrailViolation("Query blocked: Disallowed URL scheme detected. Only http:// and https:// URLs are supported.")
+        raise GuardrailViolation(REFUSAL_URL, "Disallowed URL scheme detected.")
 
     urls = [u.rstrip(".,;:!?") for u in _HTTP_URL_RE.findall(cleaned)]
     if len(urls) > MAX_URLS_PER_QUERY:
-        raise GuardrailViolation(f"Too many URLs in one query (max {MAX_URLS_PER_QUERY} per request).")
+        raise GuardrailViolation(REFUSAL_URL, f"Too many URLs ({len(urls)} > {MAX_URLS_PER_QUERY}).")
 
     for url in urls:
         err = validate_safe_url(url)
         if err:
-            raise GuardrailViolation(f"Unsafe URL blocked: {err}")
+            raise GuardrailViolation(REFUSAL_URL, f"Unsafe URL blocked: {err}")
 
     # 3. Deterministic prompt injection / malicious intent filter
     for pattern in _INJECTION_PATTERNS:
         if pattern.search(cleaned):
-            raise GuardrailViolation("Query blocked: Prompt override or unauthorized extraction pattern detected.")
+            raise GuardrailViolation(REFUSAL_DEFAULT, "Prompt override or unauthorized extraction pattern detected.")
 
     return cleaned
 

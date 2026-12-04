@@ -41,7 +41,12 @@ from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
 from tool_retriever import SemanticToolRetriever, MAX_RETRIEVED_TOOLS
 from mcp_tools import BrightDataMCPManager
 from db_cache import db_cache
-from input_guardrails import run_fast_guardrails, evaluate_query_with_llm_judge, GuardrailViolation
+from input_guardrails import (
+    run_fast_guardrails,
+    evaluate_query_with_llm_judge,
+    get_friendly_refusal,
+    GuardrailViolation,
+)
 
 MAX_GRAPH_STEPS = 10          # Hard LangGraph step cap to prevent infinite tool loops
 MAX_TOOL_CALLS_PER_QUERY = 5  # Hard per-query tool execution cap
@@ -280,27 +285,48 @@ def extract_text_content(content: Any) -> str:
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
-async def _prepare_request(request: ScrapeRequest) -> tuple[str, Optional[Dict[str, Any]]]:
-    """Runs Tier 1 fast guardrails, checks Supabase cache, then runs Tier 2 LLM Judge on cache miss."""
+async def _prepare_request(request: ScrapeRequest) -> tuple[str, Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Runs Tier 1 fast guardrails, checks Supabase cache, then runs Tier 2 LLM Judge.
+    Returns (clean_query, cached_row, friendly_refusal).
+    """
     try:
         clean_query = run_fast_guardrails(request.query)
     except GuardrailViolation as exc:
-        logger.warning(f"Tier 1 guardrail blocked query: {exc}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        logger.warning(f"Tier 1 guardrail blocked query: {exc.internal_reason}")
+        return "", None, exc.user_message
 
     cached = db_cache.get_cached_result(clean_query, force_refresh=request.force_refresh)
     if cached:
-        return clean_query, cached
+        return clean_query, cached, None
 
     verdict = await evaluate_query_with_llm_judge(clean_query)
     if not verdict.allowed:
         logger.warning(f"LLM Judge blocked query ({verdict.category}): {verdict.reason}")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Query rejected ({verdict.category}): {verdict.reason}"
-        )
+        return clean_query, None, get_friendly_refusal(verdict.category)
 
-    return clean_query, None
+    return clean_query, None, None
+
+
+def _sse_single_response(text: str, selected_tools: Optional[list[str]] = None, cached: bool = False) -> StreamingResponse:
+    """Streams a single immediate Markdown response (used for cache hits and guardrail replies)."""
+    async def single_event_generator() -> AsyncGenerator[str, None]:
+        meta: Dict[str, Any] = {"selected_tools": selected_tools or []}
+        if cached:
+            meta["cached"] = True
+        yield f"event: metadata\ndata: {json.dumps(meta)}\n\n"
+        yield f"event: final_result\ndata: {json.dumps({'text': text})}\n\n"
+        yield "event: complete\ndata: {}\n\n"
+
+    return StreamingResponse(
+        single_event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        }
+    )
 
 
 @app.get("/health", tags=["System"])
@@ -319,7 +345,14 @@ async def health_check():
 
 @app.post("/api/scrape", response_model=ScrapeResponse, dependencies=[Depends(check_rate_limit)], tags=["Scraping"])
 async def execute_scrape(request: ScrapeRequest):
-    clean_query, cached = await _prepare_request(request)
+    clean_query, cached, refusal_reply = await _prepare_request(request)
+    if refusal_reply:
+        return ScrapeResponse(
+            query=request.query,
+            selected_tools=[],
+            result=refusal_reply,
+            execution_time_seconds=0.01
+        )
     if cached:
         cached_result = cached.get("result", "") + "\n\n*(⚡ Served from ScrapeX Supabase Cache)*"
         return ScrapeResponse(
@@ -379,24 +412,12 @@ async def stream_scrape(request: ScrapeRequest):
     Emits real-time progress events: tool calls, tool returns, and final chunks.
     Enforces Tier 1 + LLM Judge guardrails and checks Supabase cache before scraping.
     """
-    clean_query, cached = await _prepare_request(request)
+    clean_query, cached, refusal_reply = await _prepare_request(request)
+    if refusal_reply:
+        return _sse_single_response(refusal_reply)
     if cached:
-        async def cached_event_generator() -> AsyncGenerator[str, None]:
-            cached_tools = cached.get("selected_tools", [])
-            yield f"event: metadata\ndata: {json.dumps({'selected_tools': cached_tools, 'cached': True})}\n\n"
-            cached_text = cached.get("result", "") + "\n\n*(⚡ Served from ScrapeX Supabase Cache)*"
-            yield f"event: final_result\ndata: {json.dumps({'text': cached_text})}\n\n"
-            yield "event: complete\ndata: {}\n\n"
-
-        return StreamingResponse(
-            cached_event_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            }
-        )
+        cached_text = cached.get("result", "") + "\n\n*(⚡ Served from ScrapeX Supabase Cache)*"
+        return _sse_single_response(cached_text, selected_tools=cached.get("selected_tools", []), cached=True)
 
     # 2. Live Agent Scrape
     start_time = datetime.datetime.now()
