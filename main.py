@@ -225,10 +225,10 @@ def build_request_agent(query: str, top_k: int, temperature: float):
         max_retries=1  # Fail fast to trigger fallback without long retry hangs
     )
 
-    # 2. Fallback Model: Groq Qwen 2.5/3.8 (Takes over when Gemini hits limits/overload)
+    # 2. Fallback Model: Groq GPT-OSS 120B (Takes over when Gemini hits limits/overload/geo-block)
     fallback_llm = ChatGroq(
         groq_api_key=os.getenv("GROQ_API_KEY"),
-        model_name="qwen/qwen3.8-27b",
+        model_name="openai/gpt-oss-120b",
         temperature=temperature,
         max_retries=1
     )
