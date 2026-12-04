@@ -35,7 +35,7 @@ from langchain_groq import ChatGroq
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.prebuilt import create_react_agent
 from langgraph.errors import GraphRecursionError
-from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage, HumanMessage
 
 # Import our modular components
 from tool_retriever import SemanticToolRetriever, MAX_RETRIEVED_TOOLS
@@ -274,6 +274,8 @@ def extract_text_content(content: Any) -> str:
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text":
                 parts.append(item.get("text", ""))
+            elif isinstance(item, dict):
+                continue  # Ignore non-text blocks (e.g., thinking/metadata)
             elif isinstance(item, str):
                 parts.append(item)
             else:
@@ -427,39 +429,59 @@ async def stream_scrape(request: ScrapeRequest):
         # Emit initial metadata
         yield f"event: metadata\ndata: {json.dumps({'selected_tools': selected_tools})}\n\n"
 
-        seen_messages = 0
         final_synthesized_text = ""
         tool_calls_count = 0
+        streamed_tokens = False
         try:
             run_config = {
                 "recursion_limit": MAX_GRAPH_STEPS,
                 "tags": ["scrapex-agent"],
                 "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
             }
-            async for event in agent.astream({"messages": [("human", clean_query)]}, stream_mode="values", config=run_config):
-                messages = event.get("messages", [])
-                for msg in messages[seen_messages:]:
-                    # 1. LLM decided to invoke a tool
-                    if isinstance(msg, AIMessage) and msg.tool_calls:
-                        tool_calls_count += len(msg.tool_calls)
-                        for tc in msg.tool_calls:
-                            payload = {"tool": tc.get("name"), "args": tc.get("args")}
-                            yield f"event: tool_call\ndata: {json.dumps(payload)}\n\n"
+            async for mode, data in agent.astream(
+                {"messages": [("human", clean_query)]},
+                stream_mode=["messages", "updates"],
+                config=run_config,
+            ):
+                if mode == "messages":
+                    msg, meta = data
+                    if (
+                        meta.get("langgraph_node") == "agent"
+                        and isinstance(msg, AIMessageChunk)
+                        and not getattr(msg, "tool_call_chunks", None)
+                        and not getattr(msg, "tool_calls", None)
+                    ):
+                        delta = extract_text_content(msg.content)
+                        if delta:
+                            streamed_tokens = True
+                            final_synthesized_text += delta
+                            yield f"event: token\ndata: {json.dumps({'delta': delta})}\n\n"
 
-                    # 2. Tool returned output
-                    elif isinstance(msg, ToolMessage):
-                        preview = (msg.content[:200] + "...") if len(msg.content) > 200 else msg.content
-                        payload = {"tool": msg.name, "preview": preview, "length": len(msg.content)}
-                        yield f"event: tool_result\ndata: {json.dumps(payload)}\n\n"
+                elif mode == "updates":
+                    if "agent" in data:
+                        for msg in data["agent"].get("messages", []):
+                            if isinstance(msg, AIMessage) and msg.tool_calls:
+                                # Discard any intermediate pre-tool preface before final synthesis
+                                final_synthesized_text = ""
+                                streamed_tokens = False
+                                tool_calls_count += len(msg.tool_calls)
+                                for tc in msg.tool_calls:
+                                    payload = {"tool": tc.get("name"), "args": tc.get("args")}
+                                    yield f"event: tool_call\ndata: {json.dumps(payload)}\n\n"
+                            elif isinstance(msg, AIMessage) and not msg.tool_calls:
+                                full_text = extract_text_content(msg.content)
+                                if full_text and not streamed_tokens:
+                                    final_synthesized_text = full_text
+                                    yield f"event: final_result\ndata: {json.dumps({'text': full_text})}\n\n"
+                                elif full_text:
+                                    final_synthesized_text = full_text
 
-                    # 3. Final synthesized answer
-                    elif isinstance(msg, AIMessage) and not msg.tool_calls:
-                        text_content = extract_text_content(msg.content)
-                        final_synthesized_text = text_content
-                        payload = {"text": text_content}
-                        yield f"event: final_result\ndata: {json.dumps(payload)}\n\n"
-
-                seen_messages = len(messages)
+                    if "tools" in data:
+                        for msg in data["tools"].get("messages", []):
+                            if isinstance(msg, ToolMessage):
+                                preview = (msg.content[:200] + "...") if len(msg.content) > 200 else msg.content
+                                payload = {"tool": msg.name, "preview": preview, "length": len(msg.content)}
+                                yield f"event: tool_result\ndata: {json.dumps(payload)}\n\n"
 
             # Persist into Supabase ONLY if verified with real tools and no failure markers
             if final_synthesized_text:

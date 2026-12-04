@@ -225,15 +225,20 @@ export default function Home() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    // Helper to update the assistant message in state
-    const updateAssistantMsg = (mutator: (msg: ChatMessageType) => ChatMessageType) => {
+    // Helper to update the assistant message in state; skip localStorage writes per token chunk
+    const updateAssistantMsg = (
+      mutator: (msg: ChatMessageType) => ChatMessageType,
+      persist: boolean = true
+    ) => {
       setSessions((prevSessions) => {
         const nextSessions = prevSessions.map((s) => {
           if (s.id !== activeSession.id) return s;
           const nextMsgs = s.messages.map((m) => (m.id === assistantMsgId ? mutator(m) : m));
           return { ...s, messages: nextMsgs, updatedAt: Date.now() };
         });
-        saveSessions(nextSessions);
+        if (persist) {
+          saveSessions(nextSessions);
+        }
         return nextSessions;
       });
     };
@@ -279,6 +284,16 @@ export default function Home() {
             },
           ],
         }));
+      },
+      onToken: (data) => {
+        if (!data.delta) return;
+        updateAssistantMsg(
+          (msg) => ({
+            ...msg,
+            content: (msg.content || '') + data.delta,
+          }),
+          false
+        );
       },
       onFinalResult: (data) => {
         updateAssistantMsg((msg) => ({

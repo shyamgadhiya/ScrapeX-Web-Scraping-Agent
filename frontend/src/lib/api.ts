@@ -42,6 +42,7 @@ export interface StreamScrapeParams {
   onMetadata?: (data: { selected_tools: string[] }) => void;
   onToolCall?: (data: { tool: string; args?: Record<string, any> }) => void;
   onToolResult?: (data: { tool: string; preview: string; length: number }) => void;
+  onToken?: (data: { delta: string }) => void;
   onFinalResult?: (data: { text: string }) => void;
   onComplete?: () => void;
   onError?: (error: string) => void;
@@ -57,6 +58,7 @@ export async function streamScrape({
   onMetadata,
   onToolCall,
   onToolResult,
+  onToken,
   onFinalResult,
   onComplete,
   onError,
@@ -99,6 +101,38 @@ export async function streamScrape({
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
 
+    const dispatchEvent = (eventType: string, dataStr: string) => {
+      if (!dataStr && eventType !== 'complete') return;
+      try {
+        const parsedData = dataStr ? JSON.parse(dataStr) : {};
+        switch (eventType) {
+          case 'metadata':
+            onMetadata?.(parsedData);
+            break;
+          case 'tool_call':
+            onToolCall?.(parsedData);
+            break;
+          case 'tool_result':
+            onToolResult?.(parsedData);
+            break;
+          case 'token':
+            onToken?.(parsedData);
+            break;
+          case 'final_result':
+            onFinalResult?.(parsedData);
+            break;
+          case 'complete':
+            onComplete?.();
+            break;
+          case 'error':
+            onError?.(parsedData.error || 'Unknown error occurred in agent stream');
+            break;
+        }
+      } catch (parseErr) {
+        console.warn('Failed to parse SSE payload:', dataStr, parseErr);
+      }
+    };
+
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -125,32 +159,7 @@ export async function streamScrape({
           }
         }
 
-        try {
-          const parsedData = dataStr ? JSON.parse(dataStr) : {};
-
-          switch (eventType) {
-            case 'metadata':
-              onMetadata?.(parsedData);
-              break;
-            case 'tool_call':
-              onToolCall?.(parsedData);
-              break;
-            case 'tool_result':
-              onToolResult?.(parsedData);
-              break;
-            case 'final_result':
-              onFinalResult?.(parsedData);
-              break;
-            case 'complete':
-              onComplete?.();
-              break;
-            case 'error':
-              onError?.(parsedData.error || 'Unknown error occurred in agent stream');
-              break;
-          }
-        } catch (parseErr) {
-          console.warn('Failed to parse SSE payload:', dataStr, parseErr);
-        }
+        dispatchEvent(eventType, dataStr);
       }
     }
 
@@ -163,15 +172,7 @@ export async function streamScrape({
         if (line.startsWith('event:')) eventType = line.slice(6).trim();
         else if (line.startsWith('data:')) dataStr = line.slice(5).trim();
       }
-      if (dataStr) {
-        try {
-          const parsedData = JSON.parse(dataStr);
-          if (eventType === 'final_result') onFinalResult?.(parsedData);
-          else if (eventType === 'complete') onComplete?.();
-        } catch {
-          // ignore trailing invalid chunk
-        }
-      }
+      dispatchEvent(eventType, dataStr);
     }
   } catch (err: any) {
     if (err.name === 'AbortError') {
