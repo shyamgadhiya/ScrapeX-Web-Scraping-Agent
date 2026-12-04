@@ -41,6 +41,7 @@ from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
 from tool_retriever import SemanticToolRetriever, MAX_RETRIEVED_TOOLS
 from mcp_tools import BrightDataMCPManager
 from db_cache import db_cache
+from input_guardrails import run_fast_guardrails, evaluate_query_with_llm_judge, GuardrailViolation
 
 MAX_GRAPH_STEPS = 10          # Hard LangGraph step cap to prevent infinite tool loops
 MAX_TOOL_CALLS_PER_QUERY = 5  # Hard per-query tool execution cap
@@ -279,6 +280,29 @@ def extract_text_content(content: Any) -> str:
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+async def _prepare_request(request: ScrapeRequest) -> tuple[str, Optional[Dict[str, Any]]]:
+    """Runs Tier 1 fast guardrails, checks Supabase cache, then runs Tier 2 LLM Judge on cache miss."""
+    try:
+        clean_query = run_fast_guardrails(request.query)
+    except GuardrailViolation as exc:
+        logger.warning(f"Tier 1 guardrail blocked query: {exc}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    cached = db_cache.get_cached_result(clean_query, force_refresh=request.force_refresh)
+    if cached:
+        return clean_query, cached
+
+    verdict = await evaluate_query_with_llm_judge(clean_query)
+    if not verdict.allowed:
+        logger.warning(f"LLM Judge blocked query ({verdict.category}): {verdict.reason}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Query rejected ({verdict.category}): {verdict.reason}"
+        )
+
+    return clean_query, None
+
+
 @app.get("/health", tags=["System"])
 async def health_check():
     """Health probe for container orchestrators (Render, Docker, Kubernetes)."""
@@ -288,25 +312,25 @@ async def health_check():
         "mcp_connected": state.mcp_manager is not None and state.mcp_manager.session is not None,
         "indexed_tools": len(state.retriever.tools) if state.retriever else 0,
         "langsmith_tracing": os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true",
-        "supabase_connected": db_cache.client is not None
+        "supabase_connected": db_cache.client is not None,
+        "input_guardrails": True,
     }
 
 
 @app.post("/api/scrape", response_model=ScrapeResponse, dependencies=[Depends(check_rate_limit)], tags=["Scraping"])
 async def execute_scrape(request: ScrapeRequest):
-    # 1. Check Supabase Cache (Bypassed if force_refresh=True)
-    cached = db_cache.get_cached_result(request.query, force_refresh=request.force_refresh)
+    clean_query, cached = await _prepare_request(request)
     if cached:
         cached_result = cached.get("result", "") + "\n\n*(⚡ Served from ScrapeX Supabase Cache)*"
         return ScrapeResponse(
-            query=request.query,
+            query=clean_query,
             selected_tools=cached.get("selected_tools", []),
             result=cached_result,
             execution_time_seconds=0.01
         )
 
     start_time = datetime.datetime.now()
-    agent, selected_tools = build_request_agent(request.query, request.top_k_tools, request.temperature)
+    agent, selected_tools = build_request_agent(clean_query, request.top_k_tools, request.temperature)
 
     try:
         run_config = {
@@ -314,7 +338,7 @@ async def execute_scrape(request: ScrapeRequest):
             "tags": ["scrapex-agent"],
             "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
         }
-        response = await agent.ainvoke({"messages": [("human", request.query)]}, config=run_config)
+        response = await agent.ainvoke({"messages": [("human", clean_query)]}, config=run_config)
         raw_content = response["messages"][-1].content
         
         final_message = extract_text_content(raw_content)
@@ -327,16 +351,16 @@ async def execute_scrape(request: ScrapeRequest):
         )
 
         # Save to Supabase only if verified and high quality
-        db_cache.save_query(request.query, final_message, selected_tools, round(duration, 2), tool_calls_count=tool_calls_count)
+        db_cache.save_query(clean_query, final_message, selected_tools, round(duration, 2), tool_calls_count=tool_calls_count)
 
         return ScrapeResponse(
-            query=request.query,
+            query=clean_query,
             selected_tools=selected_tools,
             result=final_message,
             execution_time_seconds=round(duration, 2)
         )
     except GraphRecursionError:
-        logger.warning(f"Agent reached max recursion limit ({MAX_GRAPH_STEPS} steps) for query: '{request.query[:50]}'")
+        logger.warning(f"Agent reached max recursion limit ({MAX_GRAPH_STEPS} steps) for query: '{clean_query[:50]}'")
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Agent hit the maximum execution step limit without converging. Please try a more specific query or direct URL."
@@ -353,10 +377,9 @@ async def stream_scrape(request: ScrapeRequest):
     """
     Server-Sent Events (SSE) streaming endpoint.
     Emits real-time progress events: tool calls, tool returns, and final chunks.
-    Checks Supabase cache before running live scrape to preserve tokens.
+    Enforces Tier 1 + LLM Judge guardrails and checks Supabase cache before scraping.
     """
-    # 1. Check Supabase Cache (Bypassed if force_refresh=True)
-    cached = db_cache.get_cached_result(request.query, force_refresh=request.force_refresh)
+    clean_query, cached = await _prepare_request(request)
     if cached:
         async def cached_event_generator() -> AsyncGenerator[str, None]:
             cached_tools = cached.get("selected_tools", [])
@@ -377,7 +400,7 @@ async def stream_scrape(request: ScrapeRequest):
 
     # 2. Live Agent Scrape
     start_time = datetime.datetime.now()
-    agent, selected_tools = build_request_agent(request.query, request.top_k_tools, request.temperature)
+    agent, selected_tools = build_request_agent(clean_query, request.top_k_tools, request.temperature)
 
     async def event_generator() -> AsyncGenerator[str, None]:
         # Emit initial metadata
@@ -392,7 +415,7 @@ async def stream_scrape(request: ScrapeRequest):
                 "tags": ["scrapex-agent"],
                 "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
             }
-            async for event in agent.astream({"messages": [("human", request.query)]}, stream_mode="values", config=run_config):
+            async for event in agent.astream({"messages": [("human", clean_query)]}, stream_mode="values", config=run_config):
                 messages = event.get("messages", [])
                 for msg in messages[seen_messages:]:
                     # 1. LLM decided to invoke a tool
@@ -421,7 +444,7 @@ async def stream_scrape(request: ScrapeRequest):
             if final_synthesized_text:
                 duration = (datetime.datetime.now() - start_time).total_seconds()
                 db_cache.save_query(
-                    request.query,
+                    clean_query,
                     final_synthesized_text,
                     selected_tools,
                     round(duration, 2),
@@ -431,7 +454,7 @@ async def stream_scrape(request: ScrapeRequest):
             yield "event: complete\ndata: {}\n\n"
 
         except GraphRecursionError:
-            logger.warning(f"Stream hit max recursion limit ({MAX_GRAPH_STEPS} steps) on query: '{request.query[:50]}'")
+            logger.warning(f"Stream hit max recursion limit ({MAX_GRAPH_STEPS} steps) on query: '{clean_query[:50]}'")
             yield f"event: error\ndata: {json.dumps({'error': f'Stopped after reaching the maximum step limit ({MAX_GRAPH_STEPS}) to prevent an infinite loop. Please refine your query or retry.'})}\n\n"
         except Exception as err:
             logger.error(f"Stream error: {err}", exc_info=True)

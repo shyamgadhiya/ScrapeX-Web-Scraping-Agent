@@ -11,6 +11,7 @@ import jsonschema
 from langchain_core.tools import BaseTool
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from input_guardrails import validate_safe_url
 
 # Load variables from .env
 load_dotenv()
@@ -111,9 +112,16 @@ class MCPToolWrapper(BaseTool):
         if raw_schema.get("additionalProperties") is False:
             clean_args = {k: v for k, v in clean_args.items() if k in properties}
 
-        # Pre-flight URL format validation
-        if "url" in clean_args and not str(clean_args["url"]).startswith(("http://", "https://")):
-            return clean_args, f"Schema Validation Error on '{self.name}': 'url' must start with http:// or https://."
+        # Pre-flight URL format & SSRF validation
+        if "url" in clean_args:
+            url_err = validate_safe_url(str(clean_args["url"]))
+            if url_err:
+                return clean_args, f"Schema Validation Error on '{self.name}': {url_err}"
+        if "urls" in clean_args and isinstance(clean_args["urls"], list):
+            for u in clean_args["urls"]:
+                url_err = validate_safe_url(str(u))
+                if url_err:
+                    return clean_args, f"Schema Validation Error on '{self.name}': {url_err}"
 
         # Pre-flight JSON Schema validation (required fields, types, enums, min/max bounds)
         if raw_schema:
