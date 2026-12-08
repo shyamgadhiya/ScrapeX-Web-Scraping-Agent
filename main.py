@@ -49,7 +49,7 @@ from input_guardrails import (
     GuardrailViolation,
 )
 
-MAX_GRAPH_STEPS = 10               # Hard LangGraph step cap to prevent infinite tool loops
+MAX_GRAPH_STEPS = 14               # Hard LangGraph step cap to prevent infinite tool loops
 MAX_TOOL_CALLS_PER_QUERY = 5       # Hard per-query tool execution cap
 MAX_STREAM_TIMEOUT_SECONDS = 90    # End-to-end agent wall-clock deadline to prevent hung streams
 LLM_REQUEST_TIMEOUT_SECONDS = 25.0 # Bound Gemini/Groq HTTP+stream lifetime so fallback triggers promptly
