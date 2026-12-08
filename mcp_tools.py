@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import asyncio
 import logging
 import urllib.parse
 from typing import Any, Dict, List, Optional, Type
@@ -168,7 +169,10 @@ class MCPToolWrapper(BaseTool):
             return validation_error
 
         try:
-            result = await self.session.call_tool(self.name, arguments=clean_args)
+            result = await asyncio.wait_for(
+                self.session.call_tool(self.name, arguments=clean_args),
+                timeout=35.0,
+            )
             is_error = bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
             texts = [c.text for c in result.content if getattr(c, "type", "") == "text"]
             full_output = "\n".join(texts) if texts else str(result.content)
@@ -182,7 +186,10 @@ class MCPToolWrapper(BaseTool):
                 try:
                     encoded_q = urllib.parse.quote_plus(q_text)
                     ddg_url = f"https://html.duckduckgo.com/html/?q={encoded_q}"
-                    fb_result = await self.session.call_tool("web_fetch", arguments={"url": ddg_url})
+                    fb_result = await asyncio.wait_for(
+                        self.session.call_tool("web_fetch", arguments={"url": ddg_url}),
+                        timeout=25.0,
+                    )
                     fb_err = bool(getattr(fb_result, "is_error", False) or getattr(fb_result, "isError", False))
                     fb_texts = [c.text for c in fb_result.content if getattr(c, "type", "") == "text"]
                     fb_output = "\n".join(fb_texts) if fb_texts else str(fb_result.content)
@@ -201,7 +208,7 @@ class MCPToolWrapper(BaseTool):
             return full_output
         except Exception as e:
             self._record_failure(call_sig)
-            return f"Tool Execution Error on '{self.name}': {str(e)}"
+            return f"Tool Execution Error on '{self.name}': {str(e) or type(e).__name__}"
 
 
 class BrightDataMCPManager:

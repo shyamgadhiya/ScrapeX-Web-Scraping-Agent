@@ -1,4 +1,4 @@
-import { BackendHealth } from '@/types';
+import { BackendHealth, ScrapeSource } from '@/types';
 
 export async function checkBackendHealth(backendUrl: string): Promise<BackendHealth> {
   const url = `${backendUrl.replace(/\/+$/, '')}/health`;
@@ -38,6 +38,7 @@ export interface StreamScrapeParams {
   topK: number;
   temperature: number;
   forceRefresh?: boolean;
+  preferredSources?: ScrapeSource[];
   signal?: AbortSignal;
   onMetadata?: (data: { selected_tools: string[] }) => void;
   onToolCall?: (data: { tool: string; args?: Record<string, any> }) => void;
@@ -54,6 +55,7 @@ export async function streamScrape({
   topK,
   temperature,
   forceRefresh = false,
+  preferredSources = [],
   signal,
   onMetadata,
   onToolCall,
@@ -76,6 +78,7 @@ export async function streamScrape({
         top_k_tools: topK,
         temperature,
         force_refresh: Boolean(forceRefresh),
+        preferred_sources: preferredSources,
       }),
       signal,
     });

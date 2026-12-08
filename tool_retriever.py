@@ -1,6 +1,6 @@
 import numpy as np
 import logging
-from typing import List
+from typing import List, Optional
 from langchain_core.tools import BaseTool
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -42,6 +42,8 @@ BROWSER_INTENT_KEYWORDS = ("browser", "javascript", "dynamic", "interact", "rend
 
 # Synthetic intent keywords to boost TF-IDF cosine similarity
 INTENT_BOOSTS = {
+    "youtube_read": "youtube video link url watch transcript subtitles captions channel summary describe",
+    "youtube_search": "youtube search find videos tutorials talks reviews channel",
     "search_engine": "search Google Bing web results find products find news prices lookup articles reddit forums query information stock market top gainers tickers",
     "web_fetch": "scrape read webpage URL article content full text product details reddit comments forum threads table data markdown html",
     "search_engine_batch": "run multiple parallel search queries on Google Bing at once compare multiple topics",
@@ -76,12 +78,25 @@ class SemanticToolRetriever:
         self.corpus_vectors = self.tfidf.fit_transform(corpus)
         logger.info(f"Successfully indexed {len(self.tools)} tools into semantic retriever (RAM: < 15MB).")
 
-    def get_relevant_tools(self, query: str, top_k: int = 3) -> List[BaseTool]:
+    def get_relevant_tools(
+        self,
+        query: str,
+        top_k: int = 3,
+        preferred_sources: Optional[List[str]] = None,
+    ) -> List[BaseTool]:
         if not self.tools or self.corpus_vectors is None:
             return []
 
-        capped_k = max(1, min(top_k, MAX_RETRIEVED_TOOLS, len(self.tools)))
         q_lower = query.lower()
+        sources = {s.lower() for s in (preferred_sources or [])}
+        want_youtube = "youtube" in sources or any(k in q_lower for k in ("youtube.com", "youtu.be", "youtube"))
+
+        # Ensure YouTube channel AND Bright Data fallback tools fit together
+        min_needed = 4 if want_youtube else 1
+        max_cap = MAX_RETRIEVED_TOOLS
+        effective_k = max(min(top_k, max_cap), min_needed)
+        capped_k = max(1, min(effective_k, max_cap, len(self.tools)))
+
         allow_browser = any(kw in q_lower for kw in BROWSER_INTENT_KEYWORDS)
         has_url = "http://" in q_lower or "https://" in q_lower
 
@@ -89,8 +104,13 @@ class SemanticToolRetriever:
         sim_scores = cosine_similarity(query_vec, self.corpus_vectors)[0]
         ranked_indices = np.argsort(sim_scores)[::-1]
 
-        # Build core anchor tools first (never overwrite one anchor with another)
-        anchor_order = ["web_fetch", "search_engine"] if has_url else ["search_engine", "web_fetch"]
+        # Build prioritized anchor order: YouTube Agent-Reach tools first when active,
+        # followed by Bright Data core tools (web_fetch + search_engine) as fallback.
+        anchor_order: List[str] = []
+        if want_youtube:
+            anchor_order.extend(["youtube_read", "youtube_search"])
+        anchor_order.extend(["web_fetch", "search_engine"] if has_url else ["search_engine", "web_fetch"])
+
         final_tools: List[BaseTool] = []
         seen_names = set()
 
@@ -111,7 +131,6 @@ class SemanticToolRetriever:
                 continue
             if not allow_browser and tool.name in BROWSER_SESSION_TOOLS:
                 continue
-            # Require scraping_browser_navigate if scraping_browser_get_text is chosen
             if tool.name == "scraping_browser_get_text" and "scraping_browser_navigate" not in seen_names:
                 nav_tool = next((t for t in self.tools if t.name == "scraping_browser_navigate"), None)
                 if nav_tool and len(final_tools) + 2 <= capped_k:
@@ -122,5 +141,8 @@ class SemanticToolRetriever:
             final_tools.append(tool)
             seen_names.add(tool.name)
 
-        logger.info(f"Retrieved {len(final_tools)}/{capped_k} tools for query: '{query[:60]}' -> {[t.name for t in final_tools]}")
+        logger.info(
+            f"Retrieved {len(final_tools)}/{capped_k} tools (sources={sorted(sources) or ['auto']}) "
+            f"for query '{query[:50]}' -> {[t.name for t in final_tools]}"
+        )
         return final_tools

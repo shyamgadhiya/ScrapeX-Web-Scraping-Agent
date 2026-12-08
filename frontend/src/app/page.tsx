@@ -5,6 +5,7 @@ import {
   ChatSession,
   ChatMessage as ChatMessageType,
   ScrapeSettings,
+  ScrapeSource,
   BackendHealth,
   ToolEvent,
 } from '@/types';
@@ -32,6 +33,7 @@ export default function Home() {
   const [settings, setSettings] = React.useState<ScrapeSettings>(DEFAULT_SETTINGS);
   const [health, setHealth] = React.useState<BackendHealth>({ status: 'checking' });
   const [input, setInput] = React.useState('');
+  const [selectedSources, setSelectedSources] = React.useState<ScrapeSource[]>([]);
   const [isStreaming, setIsStreaming] = React.useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = React.useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = React.useState(false);
@@ -171,10 +173,27 @@ export default function Home() {
     saveSettings(newSettings);
   };
 
+  const handleToggleSource = (source: ScrapeSource) => {
+    setSelectedSources((prev) =>
+      prev.includes(source) ? prev.filter((s) => s !== source) : [...prev, source]
+    );
+  };
+
   // 4. Submit Query & Stream Execution
-  const handleSubmitQuery = async (queryText: string, forceRefresh: boolean = false) => {
+  const handleSubmitQuery = async (
+    queryText: string,
+    forceRefresh: boolean = false,
+    sourcesOverride?: ScrapeSource[]
+  ) => {
     const trimmed = queryText.trim();
     if (!trimmed || isStreaming || !activeSession) return;
+
+    const activeSources = (sourcesOverride ?? selectedSources).filter(
+      (s): s is ScrapeSource => s === 'youtube'
+    );
+    if (sourcesOverride) {
+      setSelectedSources(activeSources);
+    }
 
     setInput('');
     setIsStreaming(true);
@@ -184,6 +203,7 @@ export default function Home() {
       role: 'user',
       content: trimmed,
       timestamp: Date.now(),
+      preferredSources: activeSources,
     };
 
     const assistantMsgId = `assistant_${Date.now()}`;
@@ -249,6 +269,7 @@ export default function Home() {
       topK: settings.topK,
       temperature: settings.temperature,
       forceRefresh,
+      preferredSources: activeSources,
       signal: controller.signal,
       onMetadata: (data) => {
         updateAssistantMsg((msg) => ({
@@ -363,7 +384,9 @@ export default function Home() {
         <main className="flex-1 overflow-y-auto px-4 lg:px-6 py-4">
           <div className="w-full max-w-[90%] md:max-w-[75%] mx-auto">
             {(!activeSession || activeSession.messages.length === 0) ? (
-              <EmptyState onSelectPrompt={(prompt) => handleSubmitQuery(prompt)} />
+              <EmptyState
+                onSelectPrompt={(prompt, sources) => handleSubmitQuery(prompt, false, sources || [])}
+              />
             ) : (
               <div className="space-y-6">
                 {activeSession.messages.map((message, idx) => {
@@ -375,7 +398,14 @@ export default function Home() {
                       isStreaming={isStreaming && message.id.startsWith('assistant_')}
                       onRetryLive={
                         message.role === 'assistant' && prevUserMsg?.role === 'user' && !isStreaming
-                          ? () => handleSubmitQuery(prevUserMsg.content, true)
+                          ? () =>
+                              handleSubmitQuery(
+                                prevUserMsg.content,
+                                true,
+                                (prevUserMsg.preferredSources || []).filter(
+                                  (s): s is ScrapeSource => s === 'youtube'
+                                )
+                              )
                           : undefined
                       }
                     />
@@ -399,6 +429,8 @@ export default function Home() {
             onStop={handleStopStreaming}
             isStreaming={isStreaming}
             settings={settings}
+            selectedSources={selectedSources}
+            onToggleSource={handleToggleSource}
             onOpenSettings={() => setIsSettingsOpen(true)}
           />
         </footer>

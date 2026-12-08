@@ -26,3 +26,6 @@ truststore
 
 # Supabase Database & Cache Registry
 supabase
+
+# Agent-Reach (YouTube extra channel)
+agent-reach @ git+https://github.com/Panniantong/Agent-Reach.git

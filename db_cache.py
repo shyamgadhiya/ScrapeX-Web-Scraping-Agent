@@ -9,6 +9,9 @@ from typing import Optional, Dict, Any, List
 
 import certifi
 import truststore
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Configure Windows SSL certificate verification
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
@@ -119,12 +122,20 @@ class SupabaseCacheManager:
             self.client = None
 
     @staticmethod
-    def hash_query(query: str) -> str:
-        """Normalized SHA-256 hash of query for O(1) cache lookup."""
+    def hash_query(query: str, preferred_sources: Optional[List[str]] = None) -> str:
+        """Normalized SHA-256 hash of query (plus optional explicit sources) for O(1) cache lookup."""
         normalized = " ".join(query.strip().lower().split())
+        if preferred_sources:
+            src_key = ",".join(sorted({s.strip().lower() for s in preferred_sources if s}))
+            normalized = f"{normalized}::sources={src_key}"
         return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
-    def get_cached_result(self, query: str, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+    def get_cached_result(
+        self,
+        query: str,
+        force_refresh: bool = False,
+        preferred_sources: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
         """
         Looks up a verified cached response in Supabase within the dynamic TTL window.
         Bypassed if force_refresh is True or if stored result contains failure markers.
@@ -135,7 +146,7 @@ class SupabaseCacheManager:
             return None
 
         ttl_hours = get_dynamic_ttl_hours(query)
-        q_hash = self.hash_query(query)
+        q_hash = self.hash_query(query, preferred_sources=preferred_sources)
         try:
             cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=ttl_hours)).isoformat()
             resp = (
@@ -170,7 +181,8 @@ class SupabaseCacheManager:
         result: str,
         selected_tools: List[str],
         execution_time_seconds: float,
-        tool_calls_count: int = 1
+        tool_calls_count: int = 1,
+        preferred_sources: Optional[List[str]] = None,
     ) -> bool:
         """
         Saves high-quality verified agent extractions into Supabase.
@@ -182,7 +194,7 @@ class SupabaseCacheManager:
         if not is_cacheable_response(result, tool_calls_count):
             return False
 
-        q_hash = self.hash_query(query)
+        q_hash = self.hash_query(query, preferred_sources=preferred_sources)
         try:
             row = {
                 "query": query,

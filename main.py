@@ -22,7 +22,7 @@ import logging
 import datetime
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator, Dict, Any, Optional
+from typing import AsyncGenerator, Dict, Any, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, status, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,6 +40,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage, Huma
 # Import our modular components
 from tool_retriever import SemanticToolRetriever, MAX_RETRIEVED_TOOLS
 from mcp_tools import BrightDataMCPManager
+from agent_reach_tools import build_agent_reach_tools
 from db_cache import db_cache
 from input_guardrails import (
     run_fast_guardrails,
@@ -48,8 +49,10 @@ from input_guardrails import (
     GuardrailViolation,
 )
 
-MAX_GRAPH_STEPS = 10          # Hard LangGraph step cap to prevent infinite tool loops
-MAX_TOOL_CALLS_PER_QUERY = 5  # Hard per-query tool execution cap
+MAX_GRAPH_STEPS = 10               # Hard LangGraph step cap to prevent infinite tool loops
+MAX_TOOL_CALLS_PER_QUERY = 5       # Hard per-query tool execution cap
+MAX_STREAM_TIMEOUT_SECONDS = 90    # End-to-end agent wall-clock deadline to prevent hung streams
+LLM_REQUEST_TIMEOUT_SECONDS = 25.0 # Bound Gemini/Groq HTTP+stream lifetime so fallback triggers promptly
 
 # ---------------------------------------------------------------------------
 # Logging Configuration
@@ -98,9 +101,14 @@ async def init_background_resources():
         all_tools = await state.mcp_manager.connect_and_get_all_tools()
         logger.info(f"Loaded {len(all_tools)} tools from MCP server.")
 
+        wf_tool = next((t for t in all_tools if t.name == "web_fetch"), None)
+        se_tool = next((t for t in all_tools if t.name == "search_engine"), None)
+        reach_tools = build_agent_reach_tools(fallback_fetch=wf_tool, fallback_search=se_tool)
+        logger.info(f"Loaded {len(reach_tools)} Agent-Reach tools (YouTube with Bright Data fallback).")
+
         logger.info("Building semantic index for tools...")
         state.retriever = SemanticToolRetriever()
-        state.retriever.index_tools(all_tools)
+        state.retriever.index_tools(all_tools + reach_tools)
         logger.info("Semantic tool index is ready and active.")
     except Exception as e:
         logger.critical(f"Failed to initialize MCP or Tool Index: {e}", exc_info=True)
@@ -192,6 +200,10 @@ class ScrapeRequest(BaseModel):
     top_k_tools: int = Field(default=3, ge=1, le=6, description="Number of semantic tools to retrieve")
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
     force_refresh: bool = Field(default=False, description="Bypass cache and force a live agent re-scrape")
+    preferred_sources: List[Literal["youtube"]] = Field(
+        default_factory=list,
+        description="Optional priority scraping channel (youtube) via Agent-Reach with Bright Data fallback"
+    )
 
 class ScrapeResponse(BaseModel):
     query: str
@@ -203,57 +215,75 @@ class ScrapeResponse(BaseModel):
 # ---------------------------------------------------------------------------
 # Agent Factory Helper
 # ---------------------------------------------------------------------------
-def build_request_agent(query: str, top_k: int, temperature: float):
+def build_request_agent(
+    query: str,
+    top_k: int,
+    temperature: float,
+    preferred_sources: Optional[List[str]] = None,
+):
     if not state.retriever or not state.retriever.tools:
         raise HTTPException(
             status_code=503, 
             detail="Tool retriever is still initializing MCP tools. Please retry in a few seconds."
         )
 
-    capped_top_k = min(top_k, MAX_RETRIEVED_TOOLS)
-    raw_selected_tools = state.retriever.get_relevant_tools(query, top_k=capped_top_k)
+    raw_selected_tools = state.retriever.get_relevant_tools(
+        query, top_k=top_k, preferred_sources=preferred_sources
+    )
     # Isolate per-request call count & failure circuit-breaker budget on shallow copies
     request_budget = {"calls": 0, "max_calls": MAX_TOOL_CALLS_PER_QUERY, "failed_calls": set()}
     selected_tools = [t.model_copy(update={"budget": request_budget}) for t in raw_selected_tools]
     current_date = datetime.datetime.now().strftime("%B %d, %Y")
 
-    # 1. Primary Model: Gemini 3.1 Flash Lite (Fast & cost-effective)
+    # 1. Primary Model: Gemini 3.1 Flash Lite (Fast & cost-effective; explicit timeout triggers prompt fallback on hangs)
     primary_llm = ChatGoogleGenerativeAI(
         model="gemini-3.1-flash-lite",
         google_api_key=os.getenv("GOOGLE_API_KEY"),
         temperature=temperature,
+        timeout=LLM_REQUEST_TIMEOUT_SECONDS,
         max_retries=1  # Fail fast to trigger fallback without long retry hangs
     )
 
-    # 2. Fallback Model: Groq GPT-OSS 120B (Takes over when Gemini hits limits/overload/geo-block)
+    # 2. Fallback Model: Groq GPT-OSS 120B (Takes over when Gemini hits limits/overload/geo-block/timeout)
     fallback_llm = ChatGroq(
         groq_api_key=os.getenv("GROQ_API_KEY"),
         model_name="openai/gpt-oss-120b",
         temperature=temperature,
+        request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
         max_retries=1
     )
 
     llm_with_fallback = primary_llm.with_fallbacks([fallback_llm])
 
+    priority_note = ""
+    if preferred_sources:
+        src_list = ", ".join(preferred_sources)
+        priority_note = (
+            f"\n0. USER PRIORITY SOURCE ({src_list.upper()}):\n"
+            f"   - The user explicitly selected [{src_list}] as priority scraping target.\n"
+            "   - ALWAYS invoke `youtube_*` (Agent-Reach) tools FIRST for YouTube (Bright Data fallback is built in if blocked/limited).\n"
+        )
+
     system_prompt = f"""You are ScrapeX, an autonomous web scraping, extraction, and research agent. Today's date is {current_date}.
 
-CRITICAL WORKFLOW RULES:
-1. DIRECT URL EXTRACTION (TOP PRIORITY):
-   - If the user provides or mentions a direct URL (e.g. starting with http:// or https://, like https://groww.in/share-market-today):
-   - You MUST call `web_fetch(url=...)` directly on that URL as your FIRST step!
-   - NEVER call `search_engine` to search for a URL the user has already explicitly given you.
+CRITICAL WORKFLOW RULES:{priority_note}
+1. YOUTUBE SPECIAL CHANNEL (AGENT-REACH FIRST):
+   - For YouTube videos, URLs, transcripts/subtitles, or video searches: use `youtube_read` or `youtube_search` FIRST.
+   - These tools automatically fall back to Bright Data (`web_fetch` / `search_engine`) if rate-limited or blocked.
 
-2. SEARCH & DISCOVERY (ONLY WHEN NO URL IS GIVEN):
-   - When no specific link is provided by the user, use `search_engine(query=...)` to discover relevant links and sources.
-   - For queries targeting specific sites, use queries like: `site:reddit.com <topic>`.
-   - Once search results return candidate URLs, call `web_fetch(url=...)` on the top result to read the full page, tables, or discussions.
+2. DIRECT URL EXTRACTION (NON-YOUTUBE):
+   - If the user provides a general website URL (e.g. https://groww.in/share-market-today):
+   - Call `web_fetch(url=...)` directly on that URL as your FIRST step. NEVER use `search_engine` to look up a URL the user already provided.
+
+3. SEARCH & DISCOVERY (WHEN NO URL IS GIVEN):
+   - When no specific link is provided, use `search_engine(query=...)` to discover relevant sources, then `web_fetch(url=...)` to inspect full content.
    - For LinkedIn company/personnel searches, use `business_search`.
 
-3. STRICT ERROR & BUDGET RULES:
+4. STRICT ERROR & BUDGET RULES:
    - You have a strict limit of {MAX_TOOL_CALLS_PER_QUERY} tool calls per query.
-   - If a tool returns a Schema Validation Error or Circuit Breaker, do NOT retry the exact same parameters. Adjust or synthesize immediately.
+   - If a tool returns a Schema Validation Error or Circuit Breaker, do NOT retry the exact same parameters.
 
-4. FINAL SYNTHESIS:
+5. FINAL SYNTHESIS:
    - Provide direct, well-structured summaries with key numbers, tables, and insights.
    - Always cite source URLs in Markdown format [Source Name](URL)."""
 
@@ -298,11 +328,13 @@ async def _prepare_request(request: ScrapeRequest) -> tuple[str, Optional[Dict[s
         logger.warning(f"Tier 1 guardrail blocked query: {exc.internal_reason}")
         return "", None, exc.user_message
 
-    cached = db_cache.get_cached_result(clean_query, force_refresh=request.force_refresh)
+    cached = db_cache.get_cached_result(
+        clean_query, force_refresh=request.force_refresh, preferred_sources=request.preferred_sources
+    )
     if cached:
         return clean_query, cached, None
 
-    verdict = await evaluate_query_with_llm_judge(clean_query)
+    verdict = await evaluate_query_with_llm_judge(clean_query, preferred_sources=request.preferred_sources)
     if not verdict.allowed:
         logger.warning(f"LLM Judge blocked query ({verdict.category}): {verdict.reason}")
         return clean_query, None, get_friendly_refusal(verdict.category)
@@ -342,6 +374,7 @@ async def health_check():
         "langsmith_tracing": os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true",
         "supabase_connected": db_cache.client is not None,
         "input_guardrails": True,
+        "agent_reach_channels": ["youtube"],
     }
 
 
@@ -365,17 +398,27 @@ async def execute_scrape(request: ScrapeRequest):
         )
 
     start_time = datetime.datetime.now()
-    agent, selected_tools = build_request_agent(clean_query, request.top_k_tools, request.temperature)
+    agent, selected_tools = build_request_agent(
+        clean_query, request.top_k_tools, request.temperature, preferred_sources=request.preferred_sources
+    )
 
     try:
         run_config = {
             "recursion_limit": MAX_GRAPH_STEPS,
             "tags": ["scrapex-agent"],
-            "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
+            "metadata": {
+                "selected_tools": selected_tools,
+                "top_k": request.top_k_tools,
+                "force_refresh": request.force_refresh,
+                "preferred_sources": request.preferred_sources,
+            }
         }
-        response = await agent.ainvoke({"messages": [("human", clean_query)]}, config=run_config)
+        response = await asyncio.wait_for(
+            agent.ainvoke({"messages": [("human", clean_query)]}, config=run_config),
+            timeout=MAX_STREAM_TIMEOUT_SECONDS,
+        )
         raw_content = response["messages"][-1].content
-        
+
         final_message = extract_text_content(raw_content)
         duration = (datetime.datetime.now() - start_time).total_seconds()
 
@@ -386,13 +429,26 @@ async def execute_scrape(request: ScrapeRequest):
         )
 
         # Save to Supabase only if verified and high quality
-        db_cache.save_query(clean_query, final_message, selected_tools, round(duration, 2), tool_calls_count=tool_calls_count)
+        db_cache.save_query(
+            clean_query,
+            final_message,
+            selected_tools,
+            round(duration, 2),
+            tool_calls_count=tool_calls_count,
+            preferred_sources=request.preferred_sources,
+        )
 
         return ScrapeResponse(
             query=clean_query,
             selected_tools=selected_tools,
             result=final_message,
             execution_time_seconds=round(duration, 2)
+        )
+    except TimeoutError:
+        logger.warning(f"Agent timed out after {MAX_STREAM_TIMEOUT_SECONDS}s for query: '{clean_query[:50]}'")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f"Agent execution timed out after {MAX_STREAM_TIMEOUT_SECONDS} seconds. Please try again or narrow your query."
         )
     except GraphRecursionError:
         logger.warning(f"Agent reached max recursion limit ({MAX_GRAPH_STEPS} steps) for query: '{clean_query[:50]}'")
@@ -423,7 +479,9 @@ async def stream_scrape(request: ScrapeRequest):
 
     # 2. Live Agent Scrape
     start_time = datetime.datetime.now()
-    agent, selected_tools = build_request_agent(clean_query, request.top_k_tools, request.temperature)
+    agent, selected_tools = build_request_agent(
+        clean_query, request.top_k_tools, request.temperature, preferred_sources=request.preferred_sources
+    )
 
     async def event_generator() -> AsyncGenerator[str, None]:
         # Emit initial metadata
@@ -436,52 +494,58 @@ async def stream_scrape(request: ScrapeRequest):
             run_config = {
                 "recursion_limit": MAX_GRAPH_STEPS,
                 "tags": ["scrapex-agent"],
-                "metadata": {"selected_tools": selected_tools, "top_k": request.top_k_tools, "force_refresh": request.force_refresh}
+                "metadata": {
+                    "selected_tools": selected_tools,
+                    "top_k": request.top_k_tools,
+                    "force_refresh": request.force_refresh,
+                    "preferred_sources": request.preferred_sources,
+                }
             }
-            async for mode, data in agent.astream(
-                {"messages": [("human", clean_query)]},
-                stream_mode=["messages", "updates"],
-                config=run_config,
-            ):
-                if mode == "messages":
-                    msg, meta = data
-                    if (
-                        meta.get("langgraph_node") == "agent"
-                        and isinstance(msg, AIMessageChunk)
-                        and not getattr(msg, "tool_call_chunks", None)
-                        and not getattr(msg, "tool_calls", None)
-                    ):
-                        delta = extract_text_content(msg.content)
-                        if delta:
-                            streamed_tokens = True
-                            final_synthesized_text += delta
-                            yield f"event: token\ndata: {json.dumps({'delta': delta})}\n\n"
+            async with asyncio.timeout(MAX_STREAM_TIMEOUT_SECONDS):
+                async for mode, data in agent.astream(
+                    {"messages": [("human", clean_query)]},
+                    stream_mode=["messages", "updates"],
+                    config=run_config,
+                ):
+                    if mode == "messages":
+                        msg, meta = data
+                        if (
+                            meta.get("langgraph_node") == "agent"
+                            and isinstance(msg, AIMessageChunk)
+                            and not getattr(msg, "tool_call_chunks", None)
+                            and not getattr(msg, "tool_calls", None)
+                        ):
+                            delta = extract_text_content(msg.content)
+                            if delta:
+                                streamed_tokens = True
+                                final_synthesized_text += delta
+                                yield f"event: token\ndata: {json.dumps({'delta': delta})}\n\n"
 
-                elif mode == "updates":
-                    if "agent" in data:
-                        for msg in data["agent"].get("messages", []):
-                            if isinstance(msg, AIMessage) and msg.tool_calls:
-                                # Discard any intermediate pre-tool preface before final synthesis
-                                final_synthesized_text = ""
-                                streamed_tokens = False
-                                tool_calls_count += len(msg.tool_calls)
-                                for tc in msg.tool_calls:
-                                    payload = {"tool": tc.get("name"), "args": tc.get("args")}
-                                    yield f"event: tool_call\ndata: {json.dumps(payload)}\n\n"
-                            elif isinstance(msg, AIMessage) and not msg.tool_calls:
-                                full_text = extract_text_content(msg.content)
-                                if full_text and not streamed_tokens:
-                                    final_synthesized_text = full_text
-                                    yield f"event: final_result\ndata: {json.dumps({'text': full_text})}\n\n"
-                                elif full_text:
-                                    final_synthesized_text = full_text
+                    elif mode == "updates":
+                        if "agent" in data:
+                            for msg in data["agent"].get("messages", []):
+                                if isinstance(msg, AIMessage) and msg.tool_calls:
+                                    # Discard any intermediate pre-tool preface before final synthesis
+                                    final_synthesized_text = ""
+                                    streamed_tokens = False
+                                    tool_calls_count += len(msg.tool_calls)
+                                    for tc in msg.tool_calls:
+                                        payload = {"tool": tc.get("name"), "args": tc.get("args")}
+                                        yield f"event: tool_call\ndata: {json.dumps(payload)}\n\n"
+                                elif isinstance(msg, AIMessage) and not msg.tool_calls:
+                                    full_text = extract_text_content(msg.content)
+                                    if full_text and not streamed_tokens:
+                                        final_synthesized_text = full_text
+                                        yield f"event: final_result\ndata: {json.dumps({'text': full_text})}\n\n"
+                                    elif full_text:
+                                        final_synthesized_text = full_text
 
-                    if "tools" in data:
-                        for msg in data["tools"].get("messages", []):
-                            if isinstance(msg, ToolMessage):
-                                preview = (msg.content[:200] + "...") if len(msg.content) > 200 else msg.content
-                                payload = {"tool": msg.name, "preview": preview, "length": len(msg.content)}
-                                yield f"event: tool_result\ndata: {json.dumps(payload)}\n\n"
+                        if "tools" in data:
+                            for msg in data["tools"].get("messages", []):
+                                if isinstance(msg, ToolMessage):
+                                    preview = (msg.content[:200] + "...") if len(msg.content) > 200 else msg.content
+                                    payload = {"tool": msg.name, "preview": preview, "length": len(msg.content)}
+                                    yield f"event: tool_result\ndata: {json.dumps(payload)}\n\n"
 
             # Persist into Supabase ONLY if verified with real tools and no failure markers
             if final_synthesized_text:
@@ -491,11 +555,18 @@ async def stream_scrape(request: ScrapeRequest):
                     final_synthesized_text,
                     selected_tools,
                     round(duration, 2),
-                    tool_calls_count=tool_calls_count
+                    tool_calls_count=tool_calls_count,
+                    preferred_sources=request.preferred_sources,
                 )
 
             yield "event: complete\ndata: {}\n\n"
 
+        except asyncio.CancelledError:
+            logger.info(f"Stream cancelled by client for query: '{clean_query[:50]}'")
+            return
+        except TimeoutError:
+            logger.warning(f"Stream timed out after {MAX_STREAM_TIMEOUT_SECONDS}s on query: '{clean_query[:50]}'")
+            yield f"event: error\ndata: {json.dumps({'error': f'Stopped after reaching the {MAX_STREAM_TIMEOUT_SECONDS}s execution timeout. Please try again.'})}\n\n"
         except GraphRecursionError:
             logger.warning(f"Stream hit max recursion limit ({MAX_GRAPH_STEPS} steps) on query: '{clean_query[:50]}'")
             yield f"event: error\ndata: {json.dumps({'error': f'Stopped after reaching the maximum step limit ({MAX_GRAPH_STEPS}) to prevent an infinite loop. Please refine your query or retry.'})}\n\n"

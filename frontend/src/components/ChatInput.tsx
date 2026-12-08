@@ -1,8 +1,9 @@
 'use client';
 
 import React from 'react';
-import { ArrowUp, Square, SlidersHorizontal, Sparkles } from 'lucide-react';
-import { ScrapeSettings } from '@/types';
+import { ArrowUp, Square, SlidersHorizontal } from 'lucide-react';
+import { YouTubeIcon } from '@/components/SourceIcons';
+import { ScrapeSettings, ScrapeSource } from '@/types';
 
 interface ChatInputProps {
   input: string;
@@ -11,6 +12,8 @@ interface ChatInputProps {
   onStop: () => void;
   isStreaming: boolean;
   settings: ScrapeSettings;
+  selectedSources: ScrapeSource[];
+  onToggleSource: (source: ScrapeSource) => void;
   onOpenSettings: () => void;
   disabled?: boolean;
 }
@@ -22,6 +25,8 @@ export default function ChatInput({
   onStop,
   isStreaming,
   settings,
+  selectedSources,
+  onToggleSource,
   onOpenSettings,
   disabled = false,
 }: ChatInputProps) {
@@ -43,6 +48,14 @@ export default function ChatInput({
     }
   };
 
+  const ytActive = selectedSources.includes('youtube');
+
+  const getPlaceholder = () => {
+    if (isStreaming) return 'ScrapeX is searching and streaming... (Click stop to cancel)';
+    if (ytActive) return 'Paste a YouTube link or search YouTube videos & transcripts...';
+    return 'Search, scrape, extract, or compare any web data...';
+  };
+
   return (
     /* 3/4 of screen container matching user request */
     <div className="w-full max-w-[90%] md:max-w-[75%] mx-auto px-2 pb-6">
@@ -55,19 +68,15 @@ export default function ChatInput({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={
-              isStreaming
-                ? 'ScrapeX is searching and streaming... (Click stop to cancel)'
-                : 'Search, scrape, extract, or compare any web data...'
-            }
+            placeholder={getPlaceholder()}
             disabled={disabled}
             className="w-full resize-none bg-transparent px-3 py-2.5 text-sm sm:text-base text-zinc-950 placeholder-zinc-400 focus:outline-none max-h-48 min-h-[52px] leading-relaxed"
           />
 
           {/* Bottom Bar inside Input Box */}
-          <div className="flex items-center justify-between px-2 pt-2 border-t border-zinc-100">
-            {/* Tuning pills */}
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-2 pt-2 border-t border-zinc-100">
+            {/* Tuning pills & Priority Source toggles */}
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={onOpenSettings}
@@ -80,13 +89,29 @@ export default function ChatInput({
                 <span>temp = {settings.temperature}</span>
               </button>
 
-              <span className="hidden sm:inline-block text-xs text-zinc-400">
+              {/* Priority Source Toggle (Agent-Reach + Bright Data fallback) */}
+              <button
+                type="button"
+                disabled={isStreaming}
+                onClick={() => onToggleSource('youtube')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-all cursor-pointer ${
+                  ytActive
+                    ? 'bg-zinc-950 text-white border-zinc-950 shadow-2xs'
+                    : 'bg-zinc-50 text-zinc-700 border-zinc-200 hover:text-zinc-950 hover:border-zinc-400'
+                }`}
+                title="Prioritize YouTube scraping & transcripts (Agent-Reach + Bright Data fallback)"
+              >
+                <YouTubeIcon className={`w-3.5 h-3.5 ${ytActive ? 'text-rose-400' : 'text-zinc-500'}`} />
+                <span>YouTube</span>
+              </button>
+
+              <span className="hidden lg:inline-block text-xs text-zinc-400 ml-1">
                 Shift + Enter for new line
               </span>
             </div>
 
             {/* Submit / Stop Button */}
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 ml-auto">
               {isStreaming ? (
                 <button
                   type="button"

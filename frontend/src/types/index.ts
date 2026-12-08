@@ -1,3 +1,5 @@
+export type ScrapeSource = 'youtube';
+
 export interface ToolEvent {
   type: 'call' | 'result';
   tool: string;
@@ -14,6 +16,7 @@ export interface ChatMessage {
   timestamp: number;
   status?: 'idle' | 'streaming' | 'completed' | 'error';
   selectedTools?: string[];
+  preferredSources?: ScrapeSource[];
   toolEvents?: ToolEvent[];
   executionTime?: number;
   error?: string;
