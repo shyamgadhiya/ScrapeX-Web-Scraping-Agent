@@ -36,12 +36,9 @@ def _resolve_json_type(prop_attrs: dict) -> Any:
         return Dict[str, Any]
     if schema_type == "array":
         items = prop_attrs.get("items", {})
-        if isinstance(items, dict):
-            item_type = items.get("type")
-            if item_type == "string":
-                return List[str]
-            if item_type == "object":
-                return List[Dict[str, Any]]
+        if isinstance(items, dict) and items.get("type") == "string":
+            return List[str]
+        # Avoid List[NestedModel] ($defs/$ref fails Gemini schema validation) and accept dict/str coercion in _normalize_and_validate
         return List[Any]
     return Any
 
@@ -57,10 +54,16 @@ def build_pydantic_schema(tool_name: str, input_schema: dict) -> Type[BaseModel]
             continue
         prop_type = _resolve_json_type(prop_attrs)
         prop_desc = (prop_attrs.get("description", "") or "").strip()
+        if prop_attrs.get("type") == "array" and isinstance(prop_attrs.get("items"), dict):
+            item_obj = prop_attrs["items"]
+            if item_obj.get("type") == "object" and item_obj.get("properties"):
+                keys = list(item_obj["properties"].keys())
+                req = item_obj.get("required", [])
+                prop_desc = f"{prop_desc} Array of objects with keys {keys} (required: {req}).".strip()
         if "enum" in prop_attrs and isinstance(prop_attrs["enum"], list):
             enum_str = ", ".join(map(str, prop_attrs["enum"]))
             prop_desc = f"{prop_desc} Allowed values: [{enum_str}]".strip()
-        prop_desc = prop_desc[:200]
+        prop_desc = prop_desc[:240]
 
         if prop_name in required_fields:
             default_val = ...
@@ -108,6 +111,12 @@ class MCPToolWrapper(BaseTool):
                 if alt in clean_args and str(clean_args[alt]).startswith(("http://", "https://")):
                     clean_args["url"] = clean_args.pop(alt)
                     break
+
+        if self.name == "search_engine_batch" and isinstance(clean_args.get("queries"), list):
+            clean_args["queries"] = [
+                {"query": item.strip()} if isinstance(item, str) else item
+                for item in clean_args["queries"]
+            ]
 
         # Strip unknown keys if schema forbids additionalProperties and properties are declared
         if raw_schema.get("additionalProperties") is False:
@@ -168,47 +177,52 @@ class MCPToolWrapper(BaseTool):
             self._record_failure(call_sig)
             return validation_error
 
+        tool_timeout = (
+            25.0
+            if self.name == "search_engine"
+            else (45.0 if self.name in ("search_engine_batch", "scrape_batch") else 35.0)
+        )
         try:
             result = await asyncio.wait_for(
                 self.session.call_tool(self.name, arguments=clean_args),
-                timeout=35.0,
+                timeout=tool_timeout,
             )
             is_error = bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
             texts = [c.text for c in result.content if getattr(c, "type", "") == "text"]
             full_output = "\n".join(texts) if texts else str(result.content)
-
-            # Resilient Fallback for search_engine when Bright Data SERP fails or is denylisted
-            if self.name == "search_engine" and (
-                is_error or "search failed" in full_output.lower() or "not json" in full_output.lower() or not full_output.strip()
-            ):
-                q_text = clean_args.get("query", "")
-                logger.warning(f"Bright Data SERP failed on '{q_text[:40]}...'. Executing web_fetch search fallback...")
-                try:
-                    encoded_q = urllib.parse.quote_plus(q_text)
-                    ddg_url = f"https://html.duckduckgo.com/html/?q={encoded_q}"
-                    fb_result = await asyncio.wait_for(
-                        self.session.call_tool("web_fetch", arguments={"url": ddg_url}),
-                        timeout=25.0,
-                    )
-                    fb_err = bool(getattr(fb_result, "is_error", False) or getattr(fb_result, "isError", False))
-                    fb_texts = [c.text for c in fb_result.content if getattr(c, "type", "") == "text"]
-                    fb_output = "\n".join(fb_texts) if fb_texts else str(fb_result.content)
-                    if not fb_err and fb_output and "search failed" not in fb_output.lower():
-                        is_error = False
-                        full_output = f"[Live Web Search Results for '{q_text}']:\n" + fb_output
-                except Exception as fb_err:
-                    logger.error(f"Search fallback error: {fb_err}")
-
-            if is_error or "MCP error" in full_output:
-                self._record_failure(call_sig)
-
-            if len(full_output) > MAX_TOOL_OUTPUT_CHARS:
-                return full_output[:MAX_TOOL_OUTPUT_CHARS] + f"\n\n... [TRUNCATED to {MAX_TOOL_OUTPUT_CHARS} chars] ..."
-
-            return full_output
         except Exception as e:
+            is_error = True
+            full_output = f"Tool Execution Error on '{self.name}': {str(e) or type(e).__name__}"
+
+        # Resilient Fallback for search_engine when Bright Data SERP fails, times out, or is denylisted
+        if self.name == "search_engine" and (
+            is_error or "search failed" in full_output.lower() or "not json" in full_output.lower() or not full_output.strip()
+        ):
+            q_text = clean_args.get("query", "")
+            logger.warning(f"Bright Data SERP failed/timed out on '{q_text[:40]}...'. Executing web_fetch search fallback...")
+            try:
+                encoded_q = urllib.parse.quote_plus(q_text)
+                ddg_url = f"https://html.duckduckgo.com/html/?q={encoded_q}"
+                fb_result = await asyncio.wait_for(
+                    self.session.call_tool("web_fetch", arguments={"url": ddg_url}),
+                    timeout=12.0,
+                )
+                fb_err = bool(getattr(fb_result, "is_error", False) or getattr(fb_result, "isError", False))
+                fb_texts = [c.text for c in fb_result.content if getattr(c, "type", "") == "text"]
+                fb_output = "\n".join(fb_texts) if fb_texts else str(fb_result.content)
+                if not fb_err and fb_output and "search failed" not in fb_output.lower():
+                    is_error = False
+                    full_output = f"[Live Web Search Results for '{q_text}']:\n" + fb_output
+            except Exception as fb_err:
+                logger.error(f"Search fallback error: {type(fb_err).__name__}: {fb_err}")
+
+        if is_error or "MCP error" in full_output:
             self._record_failure(call_sig)
-            return f"Tool Execution Error on '{self.name}': {str(e) or type(e).__name__}"
+
+        if len(full_output) > MAX_TOOL_OUTPUT_CHARS:
+            return full_output[:MAX_TOOL_OUTPUT_CHARS] + f"\n\n... [TRUNCATED to {MAX_TOOL_OUTPUT_CHARS} chars] ..."
+
+        return full_output
 
 
 class BrightDataMCPManager:

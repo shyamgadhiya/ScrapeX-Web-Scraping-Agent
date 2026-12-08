@@ -253,7 +253,16 @@ def build_request_agent(
         max_retries=1
     )
 
-    llm_with_fallback = primary_llm.with_fallbacks([fallback_llm])
+    # Sticky per-request fallback: if Gemini fails/times out once in this query, keep using Groq for remaining turns.
+    sticky = {"use_fallback": False}
+    primary_bound = primary_llm.bind_tools(selected_tools)
+    fallback_bound = fallback_llm.bind_tools(selected_tools).with_listeners(
+        on_start=lambda _run: sticky.__setitem__("use_fallback", True)
+    )
+    primary_with_fallback = primary_bound.with_fallbacks([fallback_bound])
+
+    def select_model(agent_state, runtime):
+        return fallback_bound if sticky["use_fallback"] else primary_with_fallback
 
     priority_note = ""
     if preferred_sources:
@@ -273,14 +282,14 @@ CRITICAL WORKFLOW RULES:{priority_note}
 
 2. DIRECT URL EXTRACTION (NON-YOUTUBE):
    - If the user provides a general website URL (e.g. https://groww.in/share-market-today):
-   - Call `web_fetch(url=...)` directly on that URL as your FIRST step. NEVER use `search_engine` to look up a URL the user already provided.
+   - Call `web_fetch(url=...)` directly on that URL as your FIRST step. Use `scrape_batch(urls=...)` when fetching multiple URLs at once. NEVER use `search_engine` to look up a URL the user already provided.
 
-3. SEARCH & DISCOVERY (WHEN NO URL IS GIVEN):
-   - When no specific link is provided, use `search_engine(query=...)` to discover relevant sources, then `web_fetch(url=...)` to inspect full content.
-   - For LinkedIn company/personnel searches, use `business_search`.
+3. FAST BATCHED SEARCH & DISCOVERY (WHEN NO URL IS GIVEN):
+   - When a query needs multiple search angles or comparisons, prefer ONE `search_engine_batch(queries=[{{"query": "..."}}, {{"query": "..."}}])` call (each item is an object with `query`; leave `engine` omitted/bing unless asked) instead of multiple sequential `search_engine` turns.
+   - Use `search_engine(query=...)` for single focused lookups, then `web_fetch(url=...)` / `scrape_batch` only on the top promising URLs. Aim to gather data in 1-2 tool rounds and synthesize immediately.
 
 4. STRICT ERROR & BUDGET RULES:
-   - You have a strict limit of {MAX_TOOL_CALLS_PER_QUERY} tool calls per query.
+   - You have a strict limit of {MAX_TOOL_CALLS_PER_QUERY} tool calls per query. Always leave your final turn to summarize—do not keep searching indefinitely.
    - If a tool returns a Schema Validation Error or Circuit Breaker, do NOT retry the exact same parameters.
 
 5. FINAL SYNTHESIS:
@@ -288,7 +297,7 @@ CRITICAL WORKFLOW RULES:{priority_note}
    - Always cite source URLs in Markdown format [Source Name](URL)."""
 
     agent = create_react_agent(
-        model=llm_with_fallback,
+        model=select_model,
         tools=selected_tools,
         prompt=system_prompt
     )
@@ -328,8 +337,11 @@ async def _prepare_request(request: ScrapeRequest) -> tuple[str, Optional[Dict[s
         logger.warning(f"Tier 1 guardrail blocked query: {exc.internal_reason}")
         return "", None, exc.user_message
 
-    cached = db_cache.get_cached_result(
-        clean_query, force_refresh=request.force_refresh, preferred_sources=request.preferred_sources
+    cached = await asyncio.to_thread(
+        db_cache.get_cached_result,
+        clean_query,
+        force_refresh=request.force_refresh,
+        preferred_sources=request.preferred_sources,
     )
     if cached:
         return clean_query, cached, None
@@ -429,7 +441,8 @@ async def execute_scrape(request: ScrapeRequest):
         )
 
         # Save to Supabase only if verified and high quality
-        db_cache.save_query(
+        await asyncio.to_thread(
+            db_cache.save_query,
             clean_query,
             final_message,
             selected_tools,
@@ -550,7 +563,8 @@ async def stream_scrape(request: ScrapeRequest):
             # Persist into Supabase ONLY if verified with real tools and no failure markers
             if final_synthesized_text:
                 duration = (datetime.datetime.now() - start_time).total_seconds()
-                db_cache.save_query(
+                await asyncio.to_thread(
+                    db_cache.save_query,
                     clean_query,
                     final_synthesized_text,
                     selected_tools,

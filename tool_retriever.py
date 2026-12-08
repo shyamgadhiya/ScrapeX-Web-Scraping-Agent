@@ -16,6 +16,7 @@ EXCLUDED_TOOLS = {
     "chatgpt_ai_insights",
     "ask_brightdata_assistant",
     "session_stats",
+    "business_search",  # Account-disabled (beta requires business email)
     "list_dataset_fields",
     "search_dataset",
     "refresh_scrapers",
@@ -28,6 +29,7 @@ EXCLUDED_TOOLS = {
     "scraping_browser_scroll",
     "scraping_browser_scroll_to_ref",
     "scraping_browser_click_ref",
+    "scraping_browser_hover_ref",
     "scraping_browser_type_ref",
     "scraping_browser_fill_form",
     "scraping_browser_wait_for_ref",
@@ -37,6 +39,7 @@ EXCLUDED_TOOLS = {
     "scraping_browser_get_html",
 }
 
+YOUTUBE_TOOLS = {"youtube_read", "youtube_search"}
 BROWSER_SESSION_TOOLS = {"scraping_browser_navigate", "scraping_browser_get_text"}
 BROWSER_INTENT_KEYWORDS = ("browser", "javascript", "dynamic", "interact", "render", "spa", "click")
 
@@ -104,12 +107,16 @@ class SemanticToolRetriever:
         sim_scores = cosine_similarity(query_vec, self.corpus_vectors)[0]
         ranked_indices = np.argsort(sim_scores)[::-1]
 
-        # Build prioritized anchor order: YouTube Agent-Reach tools first when active,
-        # followed by Bright Data core tools (web_fetch + search_engine) as fallback.
+        # Build prioritized anchor order: YouTube Agent-Reach tools when active;
+        # otherwise prioritize batch + core Bright Data tools so multi-angle queries resolve in 1-2 turns.
         anchor_order: List[str] = []
         if want_youtube:
             anchor_order.extend(["youtube_read", "youtube_search"])
-        anchor_order.extend(["web_fetch", "search_engine"] if has_url else ["search_engine", "web_fetch"])
+            anchor_order.extend(["web_fetch", "search_engine"] if has_url else ["search_engine", "web_fetch"])
+        elif has_url:
+            anchor_order.extend(["web_fetch", "scrape_batch", "search_engine", "search_engine_batch"])
+        else:
+            anchor_order.extend(["search_engine_batch", "search_engine", "web_fetch", "scrape_batch"])
 
         final_tools: List[BaseTool] = []
         seen_names = set()
@@ -128,6 +135,8 @@ class SemanticToolRetriever:
                 break
             tool = self.tools[idx]
             if tool.name in seen_names:
+                continue
+            if not want_youtube and tool.name in YOUTUBE_TOOLS:
                 continue
             if not allow_browser and tool.name in BROWSER_SESSION_TOOLS:
                 continue
