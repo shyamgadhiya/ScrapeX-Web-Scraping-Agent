@@ -70,7 +70,7 @@ export default function Home() {
   React.useEffect(() => {
     let isMounted = true;
     const check = async () => {
-      const res = await checkBackendHealth(settings.backendUrl);
+      const res = await checkBackendHealth();
       if (isMounted) setHealth(res);
     };
 
@@ -80,7 +80,7 @@ export default function Home() {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [settings.backendUrl]);
+  }, []);
 
   // 3. Auto-scroll to bottom of chat
   const scrollToBottom = () => {
@@ -179,6 +179,9 @@ export default function Home() {
     );
   };
 
+  const normalizeSources = (sources?: ScrapeSource[]): ScrapeSource[] =>
+    (sources || []).filter((s): s is ScrapeSource => s === 'youtube');
+
   // 4. Submit Query & Stream Execution
   const handleSubmitQuery = async (
     queryText: string,
@@ -188,9 +191,7 @@ export default function Home() {
     const trimmed = queryText.trim();
     if (!trimmed || isStreaming || !activeSession) return;
 
-    const activeSources = (sourcesOverride ?? selectedSources).filter(
-      (s): s is ScrapeSource => s === 'youtube'
-    );
+    const activeSources = normalizeSources(sourcesOverride ?? selectedSources);
     if (sourcesOverride) {
       setSelectedSources(activeSources);
     }
@@ -264,7 +265,6 @@ export default function Home() {
     };
 
     await streamScrape({
-      backendUrl: settings.backendUrl,
       query: trimmed,
       topK: settings.topK,
       temperature: settings.temperature,
@@ -396,15 +396,21 @@ export default function Home() {
                       key={message.id}
                       message={message}
                       isStreaming={isStreaming && message.id.startsWith('assistant_')}
+                      onReuseQuery={
+                        message.role === 'user' && !isStreaming
+                          ? () => {
+                              setInput(message.content);
+                              setSelectedSources(normalizeSources(message.preferredSources));
+                            }
+                          : undefined
+                      }
                       onRetryLive={
                         message.role === 'assistant' && prevUserMsg?.role === 'user' && !isStreaming
                           ? () =>
                               handleSubmitQuery(
                                 prevUserMsg.content,
                                 true,
-                                (prevUserMsg.preferredSources || []).filter(
-                                  (s): s is ScrapeSource => s === 'youtube'
-                                )
+                                normalizeSources(prevUserMsg.preferredSources)
                               )
                           : undefined
                       }

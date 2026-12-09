@@ -1,7 +1,9 @@
 import { BackendHealth, ScrapeSource } from '@/types';
 
-export async function checkBackendHealth(backendUrl: string): Promise<BackendHealth> {
-  const url = `${backendUrl.replace(/\/+$/, '')}/health`;
+const BACKEND_BASE_URL = (process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000').replace(/\/+$/, '');
+
+export async function checkBackendHealth(): Promise<BackendHealth> {
+  const url = `${BACKEND_BASE_URL}/health`;
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 4000);
@@ -16,24 +18,21 @@ export async function checkBackendHealth(backendUrl: string): Promise<BackendHea
       };
     }
 
-    const data = await res.json();
+    await res.json();
     return {
       status: 'healthy',
-      mcp_connected: Boolean(data.mcp_connected),
-      indexed_tools: data.indexed_tools ?? 0,
       lastChecked: Date.now(),
     };
   } catch (err: any) {
     return {
       status: 'offline',
       lastChecked: Date.now(),
-      error: err.name === 'AbortError' ? 'Connection timed out' : (err.message || 'Server unreachable'),
+      error: err.name === 'AbortError' ? 'Connection timed out' : (err.message || 'Service unreachable'),
     };
   }
 }
 
 export interface StreamScrapeParams {
-  backendUrl: string;
   query: string;
   topK: number;
   temperature: number;
@@ -50,7 +49,6 @@ export interface StreamScrapeParams {
 }
 
 export async function streamScrape({
-  backendUrl,
   query,
   topK,
   temperature,
@@ -65,7 +63,7 @@ export async function streamScrape({
   onComplete,
   onError,
 }: StreamScrapeParams): Promise<void> {
-  const endpoint = `${backendUrl.replace(/\/+$/, '')}/api/scrape/stream`;
+  const endpoint = `${BACKEND_BASE_URL}/api/scrape/stream`;
 
   try {
     const response = await fetch(endpoint, {
@@ -181,7 +179,7 @@ export async function streamScrape({
     if (err.name === 'AbortError') {
       onError?.('Scraping stream was cancelled.');
     } else {
-      onError?.(err.message || 'Failed to connect to backend server');
+      onError?.('Unable to reach the extraction service right now.');
     }
   }
 }

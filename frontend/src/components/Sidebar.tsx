@@ -168,10 +168,14 @@ export default function Sidebar({
             <div className="flex items-center justify-between px-2 py-1 text-xs text-zinc-400">
               <span className="flex items-center gap-1.5">
                 <Layers className="w-3.5 h-3.5 text-zinc-400" />
-                Bright Data MCP
+                Extraction Engine
               </span>
               <span className="font-mono text-zinc-300 font-medium">
-                {health.indexed_tools ?? 16} Tools
+                {health.status === 'healthy'
+                  ? 'Ready'
+                  : health.status === 'checking'
+                  ? 'Checking...'
+                  : 'Offline'}
               </span>
             </div>
 
@@ -180,7 +184,7 @@ export default function Sidebar({
               className="w-full py-2.5 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-300 flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <Settings2 className="w-4 h-4 text-zinc-400" />
-              <span>Agent Settings & API</span>
+              <span>Agent Settings</span>
             </button>
           </div>
 

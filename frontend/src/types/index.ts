@@ -33,15 +33,12 @@ export interface ChatSession {
 }
 
 export interface ScrapeSettings {
-  backendUrl: string;
   topK: number;
   temperature: number;
 }
 
 export interface BackendHealth {
   status: 'healthy' | 'offline' | 'checking';
-  mcp_connected?: boolean;
-  indexed_tools?: number;
   lastChecked?: number;
   error?: string;
 }

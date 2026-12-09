@@ -31,7 +31,7 @@ const SCRAPER_TEMPLATES: {
     tag: 'YouTube Extractor',
     title: 'YouTube Video & Transcript Insights',
     query: 'Summarize the key points and insights from https://www.youtube.com/watch?v=jNQXAC9IVRw',
-    desc: 'Extracts video metadata and closed-caption transcripts via Agent-Reach with Bright Data fallback.',
+    desc: 'Extracts video metadata, chapters, and available closed-caption transcripts.',
     sources: ['youtube'],
   },
   {
@@ -72,7 +72,7 @@ export default function EmptyState({ onSelectPrompt }: EmptyStateProps) {
         Where web data meets intelligence.
       </h2>
       <p className="text-zinc-600 text-sm sm:text-base max-w-2xl mx-auto mb-8 leading-relaxed">
-        Ask complex queries across the web and YouTube. ScrapeX routes between Agent-Reach and Bright Data MCP via TF-IDF semantic retrieval to deliver live synthesized insights.
+        Ask complex questions across the live web and YouTube. ScrapeX selects the right extraction path and delivers structured synthesized insights in real time.
       </p>
 
       {/* Feature Highlights Row */}
@@ -83,7 +83,7 @@ export default function EmptyState({ onSelectPrompt }: EmptyStateProps) {
         </span>
         <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-zinc-200 shadow-2xs">
           <ShieldCheck className="w-3.5 h-3.5 text-zinc-900" />
-          Bright Data + Agent-Reach
+          Multi-Source Extraction
         </span>
         <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-zinc-200 shadow-2xs">
           <Sparkles className="w-3.5 h-3.5 text-zinc-900" />

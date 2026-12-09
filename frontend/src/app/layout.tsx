@@ -16,8 +16,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Web Scraper AI Agent | Intelligent Data Extraction Dashboard",
-  description: "AI-powered web scraping assistant with semantic tool retriever, Bright Data MCP, and real-time streaming.",
+  title: "ScrapeX | Intelligent Web Data Extraction",
+  description: "AI-powered web data extraction and real-time research assistant.",
 };
 
 export default function RootLayout({

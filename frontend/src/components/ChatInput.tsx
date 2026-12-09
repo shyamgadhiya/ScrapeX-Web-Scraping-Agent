@@ -89,7 +89,7 @@ export default function ChatInput({
                 <span>temp = {settings.temperature}</span>
               </button>
 
-              {/* Priority Source Toggle (Agent-Reach + Bright Data fallback) */}
+              {/* Priority Source Toggle */}
               <button
                 type="button"
                 disabled={isStreaming}
@@ -99,7 +99,7 @@ export default function ChatInput({
                     ? 'bg-zinc-950 text-white border-zinc-950 shadow-2xs'
                     : 'bg-zinc-50 text-zinc-700 border-zinc-200 hover:text-zinc-950 hover:border-zinc-400'
                 }`}
-                title="Prioritize YouTube scraping & transcripts (Agent-Reach + Bright Data fallback)"
+                title="Prioritize YouTube video & transcript extraction"
               >
                 <YouTubeIcon className={`w-3.5 h-3.5 ${ytActive ? 'text-rose-400' : 'text-zinc-500'}`} />
                 <span>YouTube</span>

@@ -125,7 +125,11 @@ export default function Header({
             }`}
           />
           <span className="text-[11px] font-mono text-zinc-600">
-            {health.status === 'healthy' ? 'MCP Connected' : 'Offline'}
+            {health.status === 'healthy'
+              ? 'Online'
+              : health.status === 'checking'
+              ? 'Connecting...'
+              : 'Offline'}
           </span>
         </div>
 

@@ -5,7 +5,6 @@ const ACTIVE_SESSION_STORAGE_KEY = 'web_scraper_active_session_id_v1';
 const SETTINGS_STORAGE_KEY = 'web_scraper_settings_v1';
 
 export const DEFAULT_SETTINGS: ScrapeSettings = {
-  backendUrl: process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000',
   topK: 3,
   temperature: 0.1,
 };
@@ -15,7 +14,11 @@ export function getSavedSettings(): ScrapeSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw);
+    return {
+      topK: typeof parsed?.topK === 'number' ? parsed.topK : DEFAULT_SETTINGS.topK,
+      temperature: typeof parsed?.temperature === 'number' ? parsed.temperature : DEFAULT_SETTINGS.temperature,
+    };
   } catch (e) {
     console.error('Failed to parse saved settings:', e);
     return DEFAULT_SETTINGS;

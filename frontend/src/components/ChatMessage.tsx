@@ -17,6 +17,7 @@ import {
   Sparkles,
   Globe2,
   RotateCw,
+  CornerUpLeft,
 } from 'lucide-react';
 import { ChatMessage as ChatMessageType } from '@/types';
 
@@ -24,15 +25,21 @@ interface ChatMessageProps {
   message: ChatMessageType;
   isStreaming?: boolean;
   onRetryLive?: () => void;
+  onReuseQuery?: () => void;
 }
 
-export default function ChatMessage({ message, isStreaming = false, onRetryLive }: ChatMessageProps) {
+export default function ChatMessage({
+  message,
+  isStreaming = false,
+  onRetryLive,
+  onReuseQuery,
+}: ChatMessageProps) {
   const isUser = message.role === 'user';
   const [copied, setCopied] = React.useState(false);
   const [toolsOpen, setToolsOpen] = React.useState(false);
 
   const copyToClipboard = () => {
-    if (!message.content) return;
+    if (!message.content || !navigator.clipboard?.writeText) return;
     navigator.clipboard.writeText(message.content);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
@@ -40,9 +47,43 @@ export default function ChatMessage({ message, isStreaming = false, onRetryLive 
 
   if (isUser) {
     return (
-      <div className="flex justify-end mb-6">
+      <div className="flex flex-col items-end mb-6 group">
         <div className="max-w-[85%] md:max-w-[75%] rounded-3xl bg-zinc-900 text-white px-6 py-4 text-sm sm:text-base font-medium shadow-sm">
           <p className="whitespace-pre-wrap leading-relaxed">{message.content}</p>
+        </div>
+        <div className="flex items-center gap-1.5 mt-1.5 mr-2 opacity-80 sm:opacity-60 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+          <button
+            type="button"
+            onClick={copyToClipboard}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium text-zinc-500 hover:text-zinc-950 hover:bg-zinc-200/70 transition-colors cursor-pointer"
+            title="Copy query to clipboard"
+            aria-label="Copy query"
+          >
+            {copied ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-zinc-950" />
+                <span className="text-zinc-950 font-semibold">Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy</span>
+              </>
+            )}
+          </button>
+
+          {onReuseQuery && (
+            <button
+              type="button"
+              onClick={onReuseQuery}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium text-zinc-500 hover:text-zinc-950 hover:bg-zinc-200/70 transition-colors cursor-pointer"
+              title="Load query into input box to edit or resend"
+              aria-label="Reuse query"
+            >
+              <CornerUpLeft className="w-3.5 h-3.5" />
+              <span>Reuse</span>
+            </button>
+          )}
         </div>
       </div>
     );
@@ -67,7 +108,7 @@ export default function ChatMessage({ message, isStreaming = false, onRetryLive 
               <span className="text-sm font-bold text-zinc-950 block leading-tight">
                 ScrapeX Agent
               </span>
-              <span className="text-xs text-zinc-500 font-mono">Gemini 3.1 Flash • Bright Data MCP</span>
+              <span className="text-xs text-zinc-500 font-mono">Autonomous Extraction Engine</span>
             </div>
           </div>
 

@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { X, Sliders, Server, Trash2, CheckCircle2 } from 'lucide-react';
+import { X, Trash2, CheckCircle2 } from 'lucide-react';
 import { ScrapeSettings } from '@/types';
 
 interface SettingsModalProps {
@@ -19,14 +19,12 @@ export default function SettingsModal({
   onSave,
   onClearAllSessions,
 }: SettingsModalProps) {
-  const [backendUrl, setBackendUrl] = React.useState(settings.backendUrl);
   const [topK, setTopK] = React.useState(settings.topK);
   const [temperature, setTemperature] = React.useState(settings.temperature);
   const [savedNotice, setSavedNotice] = React.useState(false);
 
   React.useEffect(() => {
     if (isOpen) {
-      setBackendUrl(settings.backendUrl);
       setTopK(settings.topK);
       setTemperature(settings.temperature);
       setSavedNotice(false);
@@ -38,7 +36,6 @@ export default function SettingsModal({
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     onSave({
-      backendUrl: backendUrl.trim(),
       topK,
       temperature,
     });
@@ -59,7 +56,7 @@ export default function SettingsModal({
               Agent & Engine Settings
             </h2>
             <p className="text-xs text-zinc-500">
-              Configure endpoints and extraction parameters
+              Configure extraction parameters
             </p>
           </div>
           <button
@@ -71,30 +68,11 @@ export default function SettingsModal({
         </div>
 
         <form onSubmit={handleSave} className="mt-5 space-y-5">
-          {/* Backend URL */}
-          <div>
-            <label className="block text-xs font-semibold text-zinc-800 mb-1.5 flex items-center gap-1.5">
-              <Server className="w-3.5 h-3.5 text-zinc-500" />
-              FastAPI Backend Endpoint
-            </label>
-            <input
-              type="text"
-              value={backendUrl}
-              onChange={(e) => setBackendUrl(e.target.value)}
-              placeholder="http://localhost:8000"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-50 border border-zinc-200 text-xs sm:text-sm text-zinc-900 placeholder-zinc-400 focus:outline-none focus:border-zinc-500 transition-colors"
-              required
-            />
-            <p className="mt-1 text-[11px] text-zinc-500">
-              Address where <code>main.py</code> (FastAPI) is listening.
-            </p>
-          </div>
-
           {/* Top-K Tools Slider */}
           <div>
             <div className="flex justify-between items-center mb-1.5">
               <label className="text-xs font-semibold text-zinc-800">
-                Top Semantic Tools (top_k_tools)
+                Search Depth (Tools per Query)
               </label>
               <span className="text-xs font-mono font-semibold text-zinc-900 bg-zinc-100 px-2 py-0.5 rounded border border-zinc-200">
                 {topK} tools
